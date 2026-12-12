@@ -63,7 +63,7 @@ class MainActivity : Activity() {
     private var editingControls = false
 
     private val prefs by lazy { getSharedPreferences("bs1_render_prefs", MODE_PRIVATE) }
-    private val resPresets = listOf("360p", "540p", "720p", "900p", "1080p", "1440p")
+    private val resPresets = listOf("360p", "420p", "480p", "540p", "720p", "900p", "1080p", "1440p")
     private var driverMode = "custom"
     private var internalRes = "720p"
     private var vkScale = 1

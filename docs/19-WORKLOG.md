@@ -6,6 +6,79 @@ holds the current snapshot; this file holds the history.
 
 ---
 
+## Session 34 — 2026-12-12 — Mali darkness SOLVED: FP16 mediump destroys light constants (uncommitted)
+
+- **Symptom:** SM-G998B (Mali-G78) scene ~38% darker than SM-A366B (Adreno 710) at the
+  identical save spot (center-crop luminance 9.9 vs 15.9). Also: yellow spotlight
+  flickers in a clean 2-frame on/off alternation on **both** GPUs (47 fps capture:
+  `231,65,227,64...`; Mali: `14,115,10,136...`) — a separate renderer ping-pong,
+  still open.
+- **Ruled out by A/B:** shader-cache purge, idle warm-up (flat over 2 min), RES-toggle
+  state, depth-clamp emulation (implemented + verified active, no change), R32F depth
+  path, skipping the spotlight pass, skipping the fog pass, BC4/BC5 byte-swap variants,
+  BC→RGBA expansion, no-S3TC/no-norm16 (Adreno forced-fallback runs inconclusive due to
+  camera drift + load hangs).
+- **Root cause (verified):** Mali `mediump` is true FP16 (`glGetShaderPrecisionFormat`
+  mantissa=10). BioShock light-matrix constants include ~1e-5 terms (spot PS `PC[1..3]`),
+  below FP16's smallest normal (6.1e-05) — they quantize/flush in mediump GPRs and UBO
+  reads, collapsing light cones and deleting ambient fill. Adreno reports a 24-bit
+  mediump mantissa (FP32-backed), hence unaffected. Blanket `BS1_HIGHP` trig A/B:
+  baseline mean 14.56 → highp 21.91 → baseline repeat 14.49 (same save/spot/protocol).
+- **Fix (`gles3_backend.cpp`):** detect true-FP16 mediump once at init
+  (`mediump precision: mantissa=%d ... fp16=%d`); on such hardware force `BS1_HIGHP`
+  for non-depth-writing pixel shaders rendering into HDR `GL_RGBA16F` targets
+  (canon fmt 3/5/7) on non-rectangle draws — the 3D lit scene. UI/bloom/post stay
+  mediump. Also kept: VS depth-clamp emulation for `GL_EXT_depth_clamp`-less GPUs
+  (translator `v18-depthclamp-emu`, guest clip-disable bit → `flags.x & 0x20000` →
+  `clamp(cz, 0, ww)`), correctness-only, no brightness effect.
+- **Verified on SM-G998B (no trigs):** mean 20.70 / p90 52.8 vs baseline 14.5 / 32.3 —
+  matches the blanket-highp run (21.91 / 55.8). Floor light-spill restored.
+  `verify-all.py` 12/12 PASS. Mali in-game cost: ~26 fps HUD at 540p (was ~29) —
+  FP32 scene shaders; acceptable for the fix, revisit if profiling shows headroom needs.
+- **Still open:** 2-frame spotlight flicker (both GPUs, shadow-resolve cadence);
+  Adreno re-verification of the fix (promotion is mantissa-gated, expected inert there)
+  pending A36 USB reconnect; Issue 2 load hangs (~50% of boots, both devices).
+
+---
+
+## Session 33 — 2026-12-09 — "60 FPS at 540p" push: bound analysis + 420p/480p presets (uncommitted)
+
+- **Resolution scaling measured** (SM-G998B, Medical Pavilion idle, `PERF(10s)` swaps): 720p ≈ 294 (29 FPS), 540p ≈ 420–448 (42–45), 480p ≈ 486–489 (49), 420p ≈ 513–552 (51–55, thermal-throttled run), 360p ≈ 598–601 (60 FPS guest-vblank cap). Fit: frame ≈ 9.6ms fixed (CPU submission/resolves/present serial path) + fill-proportional GPU term.
+- **Non-blocking swap experiment** (`bs1_noswapblock.trig`, swap interval 0): no in-scene change (432 swaps) — guest 60Hz vblank pacing dominates; in menus it uncaps to ~1500 swaps/10s. Not shipped.
+- **GPU timer queries** (`EXT_disjoint_timer_query`, ping-pong pair, default OFF via `bs1_gputimer.trig`): Mali r38 driver query usage tanks FPS (~430→~150 swaps) — measurement only, never ship enabled. Healthy-scene GPU backpressure is nonetheless consistent with ~16–20ms/frame at 540p.
+- **Kept micro-opts:** `ResolvedFor` arm-watch once per surface (was per-resolve SDK call; res CPU ~1590→1510ms/10s); `EnsureRows` L1 cache (per-draw hash lookup removed); UBO gather-skip and parallel decode from Session 32 retained.
+- **New presets:** 420p and 480p added to launcher RES pill + native settings (`custom_settings.h`), measured above. 540p at a sustained 60 would need ~30% GPU work reduction (resolve copies / light-pass fill) — judged unsafe for visuals; 420p is the practical near-60 option, 360p hits the cap.
+- **Next action:** owner TEST build/sign-off; optional follow-ups are resolve-coalescing research for the refraction chain (currently unsafe due to feedback sampling) and per-draw hand isolation for the pre-existing banding bug.
+
+---
+
+## Session 32 — 2026-12-08 — Mali stutter hunt (frame pacing data) + hand-banding investigation (uncommitted)
+
+- **Instrumentation (permanent, in `PERF(10s)`):** present-to-present frame-time buckets, longest PM4 batch, ring fence-wait count/time (UBO/VB/index), texture-upload count/ms/max, shader-translation count/ms/max. Findings on SM-G998B at 540p: steady static pacing is already tight (437/439 frames in 20–30ms, fence waits 0.0ms, zero texture uploads); spikes occur only during camera movement/streaming.
+- **Ruled out by measurement:** fence waits (0.0ms always), shader translation (max 3.9ms, typically <1ms/shader), present filter (Perf Mode already forces bilinear+aniso1).
+- **Kept fixes:** UBO gather-skip (compare mapped constants in place, gather only when dirty; UBO section −15–20%); parallel CPU DXT/BC + uncompressed-row decode across 4 cores in `LinearizeLevel` (typical large-upload max 11–15ms → ~2–5ms; occasional cube/alloc uploads during streaming can still reach ~15–25ms); deferred resolve clamp moved after scale/bias in `textureAdjust` (matches shader-resolve semantics; translator `v17-clampafter-mediump-safe`).
+- **Reverted experiment:** minimum present-spacing sleep in `ExecutePresent` — looked good in buckets but anchored at present entry it inserted a ~14ms bubble before every swap and cut FPS 435→275 swaps/10s. Removed.
+- **Hand "metal bands" investigation:** dark navy bands across finger segments in every current-build capture, absent in the Nov-30 APK. Individually A/B'd via trigs (each verified logged): fresnel suppression, direct-copy vs shader-clamp, VB ring, ring sizes, UBO gather-skip, parallel decode, clamp order — bands persisted in all, including all-trigs-at-baseline simultaneously. Poster-region luminance is identical baseline vs current (35.4 vs 34.5), so no global exposure change. Decisive test: clean rebuild of HEAD+mediump source (stash bisect) also bands → the Nov-30 `.so` was a stale-object build (repo's known timestamp trap; its own Session-30 note mentions a force-rebuild for this) masking a pre-existing HEAD bug. Bands are **not** introduced by Session 31/32 changes; isolating the exact HEAD draw/constant at fault still needs per-draw hand isolation.
+- **Result:** steady 40–48 FPS at 540p under thermal load (ThermalStatus 1–2 after many back-to-back runs); movement frames >45ms down from ~18/10s to ~1–10/10s depending on streaming/thermal state. Boot/load guest hangs (Issue 2) still hit ~50% of launches and need a relaunch.
+- **Next action:** owner TEST build/sign-off; if hand bands still bother, next step is hand-draw isolation via `bs1_dump.trig` + targeted constant/state dump for that draw.
+
+---
+
+## Session 31 — 2026-12-08 — Mali-G78 optimization + guest rim (Fresnel) term removal (uncommitted, on top of `v0.0.8.2`)
+
+- **Device:** SM-G998B (Exynos 2100, Mali-G78 `v1.r38p0`, `s3tc=0 rgtc=0 vrs=0 norm16=0`, CPU DXT/BC decode path). Baseline at 540p CONTINUE/Medical Pavilion: **32–33 FPS**, direct-copy 42%, `tboUp` 34k–74k uploads/10s with 4k–7k GL buffer gens/10s.
+- **Rim source found:** dumped all 114 translated PS shaders used on-device (`bs1_glsl.trig` hook in `Intern`) and classified every `log2` operand. 178 sites are specular `pow(clamp(dot))`; only **2 shaders** contain the blue/white rim term `pow(clamp(1-|dot|), k) = exp2(k·log2(1-|NdotV|))` (`258eb882…`, `f1c25622…` at v15; Xenia ucode `01F022E6…`, `1C0FB7E7…`, `67AA7D38…` show the same `dp3 → add_sat(1-|dot|) → log·k → exp` sequence). The factor is used as a `(1-f)` blend weight between light vectors, so grazing-angle pixels get the rim light colour.
+- **Fix (`xenos_glsl.cpp`, translator `v16-fresneloff-mediump-safe`):** per-register chain tracking in `Translator::Alu` (DP3 opcode 16 → `clamp(-abs(dot)+1)` ADD → scalar LOG → MUL/MAD → scalar EXP); the closing EXP result is forced to `0.0`. Verified on-device: `FRESNEL-OFF suppressed 1 rim exp2 term(s)` for exactly those 2 PS hashes, no false positives in sampled scene shaders. Note DP3 is opcode **16**, DP4 is 15.
+- **Mali perf (`gles3_backend.cpp`, `gles3_resources.cpp`, `gles3_backend.h`):**
+  - Restored direct-copy resolves (`canDirectCopy = boundsOk`): the v0.0.8.2 `needShaderClamp` gate had dropped Mali direct rate 94% → 42%, each shader resolve also invalidating all GL state for the next draw. Deferred clamp/bias at sample time (`texScale/texBias/texFlags`) is the v0.0.7.6 behaviour.
+  - Mali volatile/one-shot vertex buffers now stream through the existing persistent coherent `vbRing_`+`vbRingTbo_` (was Adreno-only): first-seen ≤64KB VBs and fingerprint-changed VBs ring-stream for a 60-frame volatile window, then promote to a dedicated TBO. `tboUp` 74k → ~12–600/10s, GL gens → ~0.
+  - UBO ring 16MB → 64MB, index ring 4MB → 16MB (deeper fence pipelining, fewer wrap waits).
+  - Added trigger-gated draw-breakdown sampler (`bs1_drawbreak.trig`): `glDraw` submission 50% of draw CPU, setup 19%, VB 9%, tex 7%, UBO 6%. Perf Mode already forces bilinear+aniso1, so present is not Lanczos-bound.
+- **Result (540p, same scene):** **40–43 FPS** (`PERF(10s)` swaps 396–430), draw CPU 4.95s → ~4.0s/10s, direct resolves 100%, geometry/HUD colours unchanged in screenshots. Known guest load hangs (docs Issue 2) still occur intermittently at boot/intro load and need a relaunch; the lighthouse intro could not be re-captured this session because of that hang — verify the facade on next intro run.
+- **Next action:** owner TEST build/sign-off, then commit as the next experimental; if facade speckles persist in the intro, next suspect is specular-aliasing from cubemap `mipCount=1` (`gles3_resources.cpp` UploadTextureData).
+
+---
+
 ## Session 30 — 2026-11-26 — `v0.0.8.2-experimental` (Stability Update + On-Screen Control Editor)
 
 - **Goal:** ship the post-0.0.7.9 renderer stability patch and add an in-game editor for the touch controls.

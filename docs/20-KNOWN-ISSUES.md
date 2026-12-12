@@ -8,7 +8,16 @@ Other player devices reported: TECNO LJ9 (Android 16).
 
 ---
 
-## Issue 1 — Missing skybox / dark scene / lights not visible (Mali, OPEN)
+## Issue 1 — Missing skybox / dark scene / lights not visible (Mali, FIXED 2026-12-12 — see Session 34)
+
+Root cause was **not** the CPU DXT decoder: Mali `mediump` is true FP16
+(mantissa=10), and BioShock's light-matrix constants (~1e-5 terms) fall below
+FP16's smallest normal (6.1e-05) and quantize/flush away in mediump shaders,
+collapsing light cones. Fix: detect FP16-mediump via
+`glGetShaderPrecisionFormat` and force `BS1_HIGHP` for HDR-target 3D scene
+shaders (`gles3_backend.cpp`). Verified on SM-G998B: same-save scene luminance
+14.5 → 20.7 (matches blanket-highp A/B 21.9). The DXT-decoder hypothesis below
+is retained for history; the skybox symptom shares the same mediump cause.
 
 ### Symptom
 - No skybox in outdoor areas; the lighthouse area is too dark to navigate.

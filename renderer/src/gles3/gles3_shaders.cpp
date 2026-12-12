@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -565,7 +566,16 @@ Gles3Shaders::Handle Gles3Shaders::Intern(const uint32_t* words, uint32_t count,
   byHash_[hash] = h;
 
   std::vector<uint32_t> vec(words, words + count);
+  const auto transT0 = std::chrono::steady_clock::now();
   XenosGlsl::Translation tr = XenosGlsl::Translate(vec, pixel);
+  {
+    const double transMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - transT0)
+            .count();
+    ++transCount_;
+    transMs_ += transMs;
+    if (transMs > transMaxMs_) transMaxMs_ = transMs;
+  }
   if (!tr.ok) {
     stage.failed = true;
     GLESERR("XenosGlsl::Translate(%s %016llx) failed: %s",
@@ -587,6 +597,13 @@ Gles3Shaders::Handle Gles3Shaders::Intern(const uint32_t* words, uint32_t count,
       }
     }
   }
+  if (tr.fresnelSuppressed > 0) {
+    static std::atomic<uint32_t> s_fresnelLogs{0};
+    if (s_fresnelLogs.fetch_add(1, std::memory_order_relaxed) < 32u) {
+      GLESLOG("FRESNEL-OFF suppressed %u rim exp2 term(s) in %s %016llx", tr.fresnelSuppressed,
+              pixel ? "PS" : "VS", static_cast<unsigned long long>(hash));
+    }
+  }
   stage.vertexFetches = std::move(tr.vertexFetches);
   stage.textureFetches = std::move(tr.textureFetches);
   stage.constantMap = std::move(tr.constantMap);
@@ -595,6 +612,23 @@ Gles3Shaders::Handle Gles3Shaders::Intern(const uint32_t* words, uint32_t count,
   stage.writesDepth = tr.writesDepth;
   stage.usesKill = tr.usesKill;
   stage.glslSource = std::move(tr.glsl);
+  // Temporary diagnostic: append translated GLSL when a trigger file exists (rim/spec hunt).
+  {
+    static constexpr const char* kGlslTrig =
+        "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_glsl.trig";
+    static constexpr const char* kGlslOut =
+        "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_glsl_dump.txt";
+    std::error_code ec;
+    if (std::filesystem::exists(kGlslTrig, ec)) {
+      std::ofstream ofs(kGlslOut, std::ios::app);
+      if (ofs) {
+        ofs << "===== " << (pixel ? "PS" : "VS") << " hash="
+            << std::hex << stage.hash << std::dec << " interp=" << (tr.usedInterpreter ? 1 : 0)
+            << " =====\n"
+            << stage.glslSource << "\n";
+      }
+    }
+  }
   return h;
 }
 

@@ -58,6 +58,7 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
     uint32_t base = 0;
     bool isDepth = false;
     bool rbSwapped = false;
+    bool watchArmed = false;  // SDK page callbacks armed once (enable-only, never disabled)
     // Set when a resolve used glCopyImageSubData with a non-unit exponent bias /
     // a clamp mode. The shader path applied these at resolve time; for the fast
     // path they are deferred to sample time via texScale/texBias/texFlags.
@@ -201,6 +202,25 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
     tboNews_ = 0;
     return v;
   }
+  struct StallStats {
+    uint32_t fenceWaits = 0;
+    double fenceWaitMs = 0.0;
+    uint32_t texUploads = 0;
+    double texUploadMs = 0.0;
+    double texUploadMaxMs = 0.0;
+    uint64_t texUploadBytes = 0;
+  };
+  StallStats TakeStallStats() {
+    StallStats s{fenceWaits_, fenceWaitMs_, texUploads_, texUploadMs_, texUploadMaxMs_,
+                 texUploadBytes_};
+    fenceWaits_ = 0;
+    fenceWaitMs_ = 0.0;
+    texUploads_ = 0;
+    texUploadMs_ = 0.0;
+    texUploadMaxMs_ = 0.0;
+    texUploadBytes_ = 0;
+    return s;
+  }
 
  private:
   rex::PhysicalRange OnPhysicalWrite(rex::PhysicalRange range, bool exact) override;
@@ -249,6 +269,12 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
   bool useVertexTextureBuffers_ = false;
   uint32_t tboUploads_ = 0;
   uint32_t tboNews_ = 0;
+  uint32_t fenceWaits_ = 0;
+  double fenceWaitMs_ = 0.0;
+  uint32_t texUploads_ = 0;
+  double texUploadMs_ = 0.0;
+  double texUploadMaxMs_ = 0.0;
+  uint64_t texUploadBytes_ = 0;
 
   struct TboPair {
     GLuint buf = 0;
@@ -269,6 +295,9 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
 
   uint64_t frame_ = 0;
   std::unordered_map<uint64_t, uint32_t> classRows_;
+  // EnsureRows L1: last surfaceInfo whose class rows are known sufficient.
+  uint32_t lastEnsureSurface_ = 0xFFFFFFFFu;
+  uint32_t lastEnsureRows_ = 0;
   std::unordered_map<uint64_t, ColorTarget> colorTargets_;
   std::unordered_map<uint64_t, DepthTarget> depthTargets_;
   std::unordered_map<uint32_t, Resolved> resolved_;
@@ -303,6 +332,8 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
   void ClearTargetL1() {
     lastColorPtr_ = nullptr;
     lastDepthPtr_ = nullptr;
+    lastEnsureSurface_ = 0xFFFFFFFFu;
+    lastEnsureRows_ = 0;
   }
 
   std::vector<uint8_t> texScratch_;

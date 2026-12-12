@@ -8,6 +8,7 @@
 #include <android/native_window.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -80,6 +81,36 @@ class Gles3Backend {
   ResolveStats GetResolveStats() const { return resolveStats_; }
   void ResetResolveStats() { resolveStats_ = ResolveStats{}; }
 
+  // Present-to-present frame-time buckets (ms): <12.5, <20, <30, <45, <70, <120, >=120.
+  struct FrameStats {
+    uint32_t buckets[7] = {};
+    uint32_t frames = 0;
+    double maxMs = 0.0;
+  };
+  FrameStats GetFrameStats() const { return frameStats_; }
+  void ResetFrameStats() { frameStats_ = FrameStats{}; }
+  // GPU frame time via EXT_disjoint_timer_query (begin at BeginFrame, end at present).
+  struct GpuStats {
+    uint32_t samples = 0;
+    double totalMs = 0.0;
+    double maxMs = 0.0;
+  };
+  GpuStats TakeGpuStats() {
+    GpuStats s = gpuStats_;
+    gpuStats_ = GpuStats{};
+    return s;
+  }
+  uint32_t TakeFenceWaits() {
+    uint32_t v = fenceWaits_;
+    fenceWaits_ = 0;
+    return v;
+  }
+  double TakeFenceWaitMs() {
+    double v = fenceWaitMs_;
+    fenceWaitMs_ = 0.0;
+    return v;
+  }
+
  private:
   struct DrawConstantsCpu {
     float viewportScale[4];
@@ -139,6 +170,7 @@ class Gles3Backend {
   GLenum lastShadingRate_ = 0x96A6;  // GL_SHADING_RATE_1X1_PIXELS_EXT
   bool hasDepthClamp_ = false;
   bool hasBufferStorage_ = false;
+  bool mediumpIsFp16_ = false;  // true-FP16 mediump (Mali); Adreno reports 24-bit mantissa
   bool noErrorContext_ = false;
   void SetShadingRate(GLenum rate);
 
@@ -151,7 +183,7 @@ class Gles3Backend {
   GLuint resolveFbo_ = 0;
   GLuint uboRing_ = 0;
   uint8_t* uboRingPtr_ = nullptr;
-  size_t uboRingSize_ = 16u * 1024u * 1024u;
+  size_t uboRingSize_ = 64u * 1024u * 1024u;
   size_t uboRingOffset_ = 0;
   size_t uboAlign_ = 256;
   GLsync uboHalfFence_[2] = {nullptr, nullptr};
@@ -159,7 +191,7 @@ class Gles3Backend {
   GLuint uboPresent_ = 0;
   GLuint indexBuf_ = 0;
   uint8_t* indexBufPtr_ = nullptr;
-  size_t indexBufCap_ = 4u * 1024u * 1024u;
+  size_t indexBufCap_ = 16u * 1024u * 1024u;
   size_t indexRingOffset_ = 0;
   GLsync indexHalfFence_[2] = {nullptr, nullptr};
   int indexHalf_ = 0;
@@ -242,6 +274,16 @@ class Gles3Backend {
 
   ResolveStats resolveStats_{};
   DrawBreakdown drawBreak_{};
+  FrameStats frameStats_{};
+  GpuStats gpuStats_{};
+  GLuint gpuQueries_[2] = {};
+  bool gpuTimerOk_ = false;
+  int gpuActiveIdx_ = -1;
+  bool gpuPending_[2] = {};
+  std::chrono::steady_clock::time_point lastPresent_{};
+  bool lastPresentValid_ = false;
+  uint32_t fenceWaits_ = 0;
+  double fenceWaitMs_ = 0.0;
 
   // Consecutive identical EDRAM->host resolves with no intervening draw are redundant.
   struct ResolveKey {

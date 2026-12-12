@@ -255,6 +255,16 @@ Releases follow an **experimental** pre-1.0 scheme:
   removal of `sustainedPerformanceMode` clock throttling and GPU thread `-8` priority
   starvation, and clean `AAUDIO_PERFORMANCE_MODE_LOW_LATENCY` audio with sample-rate
   resampling (no audio stretching).
+- **`v0.0.8.3-experimental` (Mali darkness fix)** — Fixed the dark Mali-G78 scene:
+  true-FP16 `mediump` (mantissa=10) destroyed BioShock's ~1e-5 light-matrix
+  constants, collapsing light cones. The renderer now detects FP16 mediump via
+  `glGetShaderPrecisionFormat` and forces FP32 (`BS1_HIGHP`) for HDR 3D scene
+  shaders (Adreno's FP32-backed mediump is unaffected). Also: Mali-G78 perf
+  (direct-copy resolves restored, VB ring streaming, larger UBO/index rings),
+  guest rim/Fresnel term removal, frame-pacing instrumentation, parallel CPU
+  DXT/BC decode, depth-clamp emulation for `GL_EXT_depth_clamp`-less GPUs, and
+  new 420p/480p internal-resolution presets. See `docs/19-WORKLOG.md` Sessions
+  31–34 and the Releases page for the full changelog.
 
 See the [Releases page](../../releases) for notes.
 

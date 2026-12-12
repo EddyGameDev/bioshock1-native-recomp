@@ -30,6 +30,8 @@ struct Translation {
   bool writesDepth = false;
   bool usesKill = false;
   bool usedInterpreter = false;  // true when EmitStructured failed and the 65536-step interpreter was emitted
+  uint32_t fresnelSuppressed = 0;  // exp2(pow(1-|dot|,k)) rim terms forced to 0 at translate time
+  uint32_t fresnelDiag = 0;  // packed chain-stage hit counts (diag): dot|fres<<8|log<<16|pow<<24
 };
 
 /** Translates big-endian-swapped Xenos shader microcode words into GLSL ES 3.20. */

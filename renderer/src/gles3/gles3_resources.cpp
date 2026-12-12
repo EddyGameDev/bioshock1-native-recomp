@@ -4,9 +4,12 @@
 #include <android/log.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string_view>
+#include <thread>
+#include <unistd.h>
 
 #include "bs1_filelog.h"
 #define GLESLOG(...) BS1_GLES_LOG_IMPL(ANDROID_LOG_INFO, __VA_ARGS__)
@@ -14,6 +17,7 @@
 namespace bs1::renderer::gles3 {
 
 namespace {
+
 
 // Standard GLES extension enums (supported natively on Adreno 710).
 constexpr GLenum kGlCompressedRgbaS3tcDxt1 = 0x83F1;
@@ -471,6 +475,32 @@ static void DecodeBc4Channel(const uint8_t* s, uint8_t* dst, uint32_t bw, uint32
 size_t LinearizeLevel(const uint8_t* src, size_t maxBytes, const GlTexFmt& fmt, uint32_t endian,
                       uint32_t width, uint32_t height, uint32_t pitchTexels, bool tiled,
                       uint32_t x0, uint32_t y0, std::vector<uint8_t>& out) {
+  // Parallel decode across row chunks for large textures: on Mali (no S3TC) a
+  // single 1024x1024 CPU DXT decode blocked the GPU thread for ~11-15ms (one
+  // dropped frame). Row chunks write disjoint output rows, so no locking needed.
+  auto runRows = [](uint32_t rowsTotal, auto&& rowFn) {
+    uint32_t nThreads = 1;
+    if (rowsTotal >= 32u) {
+      const unsigned hc = std::thread::hardware_concurrency();
+      nThreads = hc == 0 ? 2u : std::min(4u, std::max(2u, hc));
+      if (rowsTotal < nThreads * 8u) nThreads = 1;
+    }
+    if (nThreads <= 1u) {
+      rowFn(0u, rowsTotal);
+      return;
+    }
+    const uint32_t chunk = (rowsTotal + nThreads - 1u) / nThreads;
+    std::vector<std::thread> pool;
+    pool.reserve(nThreads - 1u);
+    for (uint32_t t = 1; t < nThreads; ++t) {
+      const uint32_t begin = t * chunk;
+      if (begin >= rowsTotal) break;
+      const uint32_t end = std::min(begin + chunk, rowsTotal);
+      pool.emplace_back([&rowFn, begin, end]() { rowFn(begin, end); });
+    }
+    rowFn(0u, std::min(chunk, rowsTotal));
+    for (auto& th : pool) th.join();
+  };
   if (fmt.compressed) {
     const uint32_t bw = (width + 3u) / 4u;
     const uint32_t bh = (height + 3u) / 4u;
@@ -486,30 +516,32 @@ size_t LinearizeLevel(const uint8_t* src, size_t maxBytes, const GlTexFmt& fmt, 
       // compressed 4x4 blocks — divide by 4 (as the non-DXT path does).
       const uint32_t bx0 = x0 / 4u;
       const uint32_t by0 = y0 / 4u;
-      for (uint32_t by = 0; by < bh; ++by) {
-        for (uint32_t bx = 0; bx < bw; ++bx) {
-          size_t off = tiled ? TiledOffset2D(bx + bx0, by + by0, pa, bpbLog2)
-                             : (static_cast<size_t>(by + by0) * pb + bx + bx0) * fmt.blockBytes;
-          if (off + fmt.blockBytes > maxBytes) continue;
-          const uint32_t cw = std::min(4u, width - bx * 4u);
-          const uint32_t ch = std::min(4u, height - by * 4u);
-          uint8_t block[16];
-          // Match the working D3D11 path: Xenos DXT/BC4/BC5 blocks are ALWAYS stored
-          // 16-bit byte-swapped regardless of the declared texture endian.
-          Swap16Bytes8(block, src + off);
-          if (fmt.blockBytes == 16u) Swap16Bytes8(block + 8, src + off + 8);
-          uint8_t* dstPx =
-              out.data() + static_cast<size_t>(by * 4u) * outStride + bx * 4u * outBpp;
-          if (fmt.dxtMode == 4u) {
-            DecodeBc4Channel(block, dstPx, cw, ch, outStride, 1u);
-          } else if (fmt.dxtMode == 5u) {
-            DecodeBc4Channel(block, dstPx, cw, ch, outStride, 2u);
-            DecodeBc4Channel(block + 8, dstPx + 1, cw, ch, outStride, 2u);
-          } else {
-            DecodeDxtBlock(block, fmt.dxtMode, dstPx, cw, ch, outStride);
+      runRows(bh, [&](uint32_t byBegin, uint32_t byEnd) {
+        for (uint32_t by = byBegin; by < byEnd; ++by) {
+          for (uint32_t bx = 0; bx < bw; ++bx) {
+            size_t off = tiled ? TiledOffset2D(bx + bx0, by + by0, pa, bpbLog2)
+                               : (static_cast<size_t>(by + by0) * pb + bx + bx0) * fmt.blockBytes;
+            if (off + fmt.blockBytes > maxBytes) continue;
+            const uint32_t cw = std::min(4u, width - bx * 4u);
+            const uint32_t ch = std::min(4u, height - by * 4u);
+            uint8_t block[16];
+            // Match the working D3D11 path: Xenos DXT/BC4/BC5 blocks are ALWAYS stored
+            // 16-bit byte-swapped regardless of the declared texture endian.
+            Swap16Bytes8(block, src + off);
+            if (fmt.blockBytes == 16u) Swap16Bytes8(block + 8, src + off + 8);
+            uint8_t* dstPx =
+                out.data() + static_cast<size_t>(by * 4u) * outStride + bx * 4u * outBpp;
+            if (fmt.dxtMode == 4u) {
+              DecodeBc4Channel(block, dstPx, cw, ch, outStride, 1u);
+            } else if (fmt.dxtMode == 5u) {
+              DecodeBc4Channel(block, dstPx, cw, ch, outStride, 2u);
+              DecodeBc4Channel(block + 8, dstPx + 1, cw, ch, outStride, 2u);
+            } else {
+              DecodeDxtBlock(block, fmt.dxtMode, dstPx, cw, ch, outStride);
+            }
           }
         }
-      }
+      });
       return out.size();
     }
     const uint32_t pitchBlocks = std::max(pitchTexels / 4u, 1u);
@@ -522,11 +554,33 @@ size_t LinearizeLevel(const uint8_t* src, size_t maxBytes, const GlTexFmt& fmt, 
     out.resize(totalBytes);
     uint8_t* dst = out.data();
     if (!tiled) {
-      for (uint32_t by = 0; by < bh; ++by) {
-        const size_t rowSrcOff = static_cast<size_t>((by + by0) * pitchBlocks + bx0) * fmt.blockBytes;
+      runRows(bh, [&](uint32_t byBegin, uint32_t byEnd) {
+        for (uint32_t by = byBegin; by < byEnd; ++by) {
+          const size_t rowSrcOff =
+              static_cast<size_t>((by + by0) * pitchBlocks + bx0) * fmt.blockBytes;
+          uint8_t* rowDst = dst + static_cast<size_t>(by) * rowBytes;
+          for (uint32_t bx = 0; bx < bw; ++bx) {
+            const size_t off = rowSrcOff + static_cast<size_t>(bx) * fmt.blockBytes;
+            uint8_t* d = rowDst + static_cast<size_t>(bx) * fmt.blockBytes;
+            if (off + fmt.blockBytes > maxBytes) {
+              std::memset(d, 0, fmt.blockBytes);
+              continue;
+            }
+            const uint8_t* s = src + off;
+            // Match the working D3D11 path: Xenos DXT/BC4/BC5 blocks are ALWAYS stored
+            // 16-bit byte-swapped regardless of the declared texture endian.
+            Swap16Bytes8(d, s);
+            if (fmt.blockBytes == 16u) Swap16Bytes8(d + 8, s + 8);
+          }
+        }
+      });
+      return totalBytes;
+    }
+    runRows(bh, [&](uint32_t byBegin, uint32_t byEnd) {
+      for (uint32_t by = byBegin; by < byEnd; ++by) {
         uint8_t* rowDst = dst + static_cast<size_t>(by) * rowBytes;
         for (uint32_t bx = 0; bx < bw; ++bx) {
-          const size_t off = rowSrcOff + static_cast<size_t>(bx) * fmt.blockBytes;
+          const size_t off = TiledOffset2D(bx + bx0, by + by0, pitchAligned, bpbLog2);
           uint8_t* d = rowDst + static_cast<size_t>(bx) * fmt.blockBytes;
           if (off + fmt.blockBytes > maxBytes) {
             std::memset(d, 0, fmt.blockBytes);
@@ -539,24 +593,7 @@ size_t LinearizeLevel(const uint8_t* src, size_t maxBytes, const GlTexFmt& fmt, 
           if (fmt.blockBytes == 16u) Swap16Bytes8(d + 8, s + 8);
         }
       }
-      return totalBytes;
-    }
-    for (uint32_t by = 0; by < bh; ++by) {
-      uint8_t* rowDst = dst + static_cast<size_t>(by) * rowBytes;
-      for (uint32_t bx = 0; bx < bw; ++bx) {
-        const size_t off = TiledOffset2D(bx + bx0, by + by0, pitchAligned, bpbLog2);
-        uint8_t* d = rowDst + static_cast<size_t>(bx) * fmt.blockBytes;
-        if (off + fmt.blockBytes > maxBytes) {
-          std::memset(d, 0, fmt.blockBytes);
-          continue;
-        }
-        const uint8_t* s = src + off;
-        // Match the working D3D11 path: Xenos DXT/BC4/BC5 blocks are ALWAYS stored
-        // 16-bit byte-swapped regardless of the declared texture endian.
-        Swap16Bytes8(d, s);
-        if (fmt.blockBytes == 16u) Swap16Bytes8(d + 8, s + 8);
-      }
-    }
+    });
     return totalBytes;
   }
 
@@ -594,7 +631,8 @@ size_t LinearizeLevel(const uint8_t* src, size_t maxBytes, const GlTexFmt& fmt, 
     return totalBytes;
   }
 
-  for (uint32_t y = 0; y < height; ++y) {
+  runRows(height, [&](uint32_t yBegin, uint32_t yEnd) {
+  for (uint32_t y = yBegin; y < yEnd; ++y) {
     uint8_t* rowDst = dst + static_cast<size_t>(y) * rowBytes;
     for (uint32_t x = 0; x < width; ++x) {
       const size_t off = tiled
@@ -654,6 +692,7 @@ size_t LinearizeLevel(const uint8_t* src, size_t maxBytes, const GlTexFmt& fmt, 
       }
     }
   }
+  });
   return totalBytes;
 }
 
@@ -1201,7 +1240,15 @@ bool Gles3Resources::EnsureRows(uint32_t surfaceInfo, uint32_t rows) {
   const uint32_t cls = ((surfaceInfo >> 16) & 3u) != 0 ? 1u : 0u;
   if (pitch == 0 || rows == 0 || rows > 4096u) return false;
   rows = std::min(rows, 1440u);
-  if (rows <= RowsForClass(pitch, cls)) return false;
+  if (surfaceInfo == lastEnsureSurface_ && rows <= lastEnsureRows_) return false;
+  {
+    const uint32_t known = RowsForClass(pitch, cls);
+    if (rows <= known) {
+      lastEnsureSurface_ = surfaceInfo;
+      lastEnsureRows_ = known;
+      return false;
+    }
+  }
   const uint32_t aligned = std::min((rows + 63u) & ~63u, 1440u);
   const uint64_t key = (static_cast<uint64_t>(pitch) << 2) | cls;
   auto it = classRows_.find(key);
@@ -1444,7 +1491,10 @@ Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t wi
     if (r.width >= width && r.height >= height && r.internalFormat == internalFormat &&
         r.isDepth == isDepth && r.tex != 0) {
       r.lastFrame = frame_;
-      if (watch_) ArmWatch(addr, 4096u);
+      if (watch_ && !r.watchArmed) {
+        ArmWatch(addr, 4096u);
+        r.watchArmed = true;
+      }
       return &r;
     }
     if (r.internalFormat == internalFormat && r.isDepth == isDepth) {
@@ -1482,7 +1532,10 @@ Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t wi
   } else if (!isDepth) {
     ClearColorTextureZero(r.tex);
   }
-  if (watch_) ArmWatch(addr, 4096u);
+  if (watch_) {
+    ArmWatch(addr, 4096u);
+    r.watchArmed = true;
+  }
 
   auto [ins, _] = resolved_.insert_or_assign(addr, r);
   RebuildResolvedDepthList();
@@ -1524,6 +1577,7 @@ void Gles3Resources::UploadTextureData(GuestTexture& tex, const uint32_t words[6
   const uint8_t* physBase = physBase_;
   const size_t totalMem = physSize_;
   if (!physBase || baseAddr >= totalMem) return;
+  const auto uploadT0 = std::chrono::steady_clock::now();
 
   uint32_t mipCount = 1;
   const bool pow2 = (width & (width - 1u)) == 0u && (height & (height - 1u)) == 0u;
@@ -1648,6 +1702,23 @@ void Gles3Resources::UploadTextureData(GuestTexture& tex, const uint32_t words[6
   tex.byteSize = static_cast<uint32_t>(std::min<size_t>(faceBytes * faces, totalMem - baseAddr));
   tex.fingerprint = Fingerprint(physBase + baseAddr, tex.byteSize);
   tex.lastCheckedFrame = frame_;
+  {
+    const double uploadMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadT0)
+            .count();
+    ++texUploads_;
+    texUploadMs_ += uploadMs;
+    if (uploadMs > texUploadMaxMs_) texUploadMaxMs_ = uploadMs;
+    texUploadBytes_ += tex.byteSize;
+    if (uploadMs > 8.0) {
+      static std::atomic<uint32_t> s_slowUploadLogs{0};
+      if (s_slowUploadLogs.fetch_add(1, std::memory_order_relaxed) < 32u) {
+        GLESLOG("TEX-UPLOAD-SLOW %.1fms fmt=%u %ux%u cube=%d mips=%u bytes=%u alloc=%d", uploadMs,
+                fmtId, width, height, isCube ? 1 : 0, mipCount, tex.byteSize,
+                needAlloc ? 1 : 0);
+      }
+    }
+  }
 }
 
 GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, uint32_t& heightOut,
@@ -1878,7 +1949,12 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
       vbHalfFence_[vbHalf_] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
       vbHalf_ ^= 1;
       if (vbHalfFence_[vbHalf_]) {
+        const auto fenceT0 = std::chrono::steady_clock::now();
         glClientWaitSync(vbHalfFence_[vbHalf_], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+        fenceWaitMs_ +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fenceT0)
+                .count();
+        ++fenceWaits_;
         glDeleteSync(vbHalfFence_[vbHalf_]);
         vbHalfFence_[vbHalf_] = nullptr;
       }
@@ -1898,7 +1974,13 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
   // promotion below so static level meshes are cached in dedicated GPU SSBOs while transient
   // 1-frame guest ring allocations still stream via allocVbRing without glGenBuffers churn!
   const bool ringUsable = vbRingPtr_ && !useVertexTextureBuffers_;
-  if (size <= 256u && ringUsable) {
+  // Mali: the persistent coherent vbRing_ + vbRingTbo_ exist too, but were never
+  // used for vertex data, so every volatile VB took UploadVertexTbo() (retire old
+  // GL buffer/texture pair + glBufferSubData, pool-miss gens) on the GPU thread.
+  // Stream volatile/one-shot VBs through the ring instead; promote to a dedicated
+  // TBO only after the volatile window expires with contents unchanged.
+  const bool tboRingUsable = useVertexTextureBuffers_ && vbRingPtr_ && vbRingTbo_;
+  if (size <= 256u && (ringUsable || tboRingUsable)) {
     return allocVbRing(ptr, size);
   }
 
@@ -1920,6 +2002,9 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
     const uint64_t prevUsedFrame = vb.lastFrame;
     vb.lastFrame = frame_;
     const uint32_t wanted = useVertexTextureBuffers_ ? size : std::max(size, vb.uploadedBytes);
+    if (tboRingUsable && frame_ <= vb.volatileUntilFrame && size <= vbRingSize_ / 4u) {
+      if (GLuint ring = allocVbRing(ptr, size)) return ring;
+    }
     if (frame_ <= vb.volatileUntilFrame && size <= 65536u && ringUsable) {
       if (vb.ssbo) {
         DeleteVertexBufferGl(vb);
@@ -2029,6 +2114,15 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
         vb.uploadedBytes = wanted;
         vb.fingerprint = fp;
         if (useVertexTextureBuffers_) {
+          if (tboRingUsable && wanted <= vbRingSize_ / 4u) {
+            if (GLuint ring = allocVbRing(ptr, wanted)) {
+              // Dedicated TBO copy is now stale: force re-promotion (wanted branch)
+              // once the volatile window expires instead of ever binding it again.
+              vb.bytes = 0;
+              vb.volatileUntilFrame = frame_ + 60u;
+              return ring;
+            }
+          }
           UploadVertexTbo(vb, ptr, wanted);
         } else {
           glBindBuffer(GL_SHADER_STORAGE_BUFFER, vb.ssbo);
@@ -2075,6 +2169,14 @@ GLuint Gles3Resources::VertexBufferFor(uint32_t address, uint32_t bytes, size_t&
     // dedicated GPU SSBO on the next frame if reused with identical contents.
     vb.uploadedBytes = size;
     return allocVbRing(ptr, size);
+  }
+  if (tboRingUsable && size <= 65536u && allocVbRing(ptr, size)) {
+    // Mali first-seen VBs stream via the ring for a 60-frame volatile window
+    // (one-shot guest ring allocations never allocate a GL buffer/TBO pair);
+    // the wanted-branch above promotes survivors to a dedicated TBO afterwards.
+    vb.uploadedBytes = size;
+    vb.volatileUntilFrame = frame_ + 60u;
+    return vbRing_;
   }
   if (watch_) {
     ArmWatch(phys, size);

@@ -31,6 +31,15 @@ constexpr GLenum kGlZeroToOneExt = 0x935F;
 constexpr GLenum kGlDepthClampExt = 0x864F;
 constexpr GLbitfield kGlMapPersistentBitExt = 0x0040u;
 constexpr GLbitfield kGlMapCoherentBitExt = 0x0080u;
+constexpr GLenum kGlTimeElapsedExt = 0x88BF;
+constexpr GLenum kGlQueryResultExt = 0x8866;
+constexpr GLenum kGlQueryResultAvailableExt = 0x8867;
+using PFNGLBEGINQUERYEXTPROC = void (*)(GLenum, GLuint);
+using PFNGLENDQUERYEXTPROC = void (*)(GLenum);
+using PFNGLGETQUERYOBJECTUIVEXTPROC = void (*)(GLuint, GLenum, GLuint*);
+PFNGLBEGINQUERYEXTPROC s_glBeginQueryEXT = nullptr;
+PFNGLENDQUERYEXTPROC s_glEndQueryEXT = nullptr;
+PFNGLGETQUERYOBJECTUIVEXTPROC s_glGetQueryObjectuivEXT = nullptr;
 
 // Xenos register indices matching render_state.h:
 constexpr uint32_t kRegSurfaceInfo = 0x2000;
@@ -254,6 +263,17 @@ bool Gles3Backend::InitEgl() {
       reinterpret_cast<BufferStorageExtFn>(eglGetProcAddress("glBufferStorageEXT"));
   const char* exts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
   hasDepthClamp_ = exts && std::strstr(exts, "GL_EXT_depth_clamp") != nullptr;
+  {
+    // True-FP16 mediump (Mali Bifrost, 10-bit mantissa) silently destroys
+    // BioShock's tiny light-matrix constants; FP32-backed mediump (Adreno)
+    // does not. Detect once via the fragment mediump precision format.
+    GLint mpRange[2] = {0, 0};
+    GLint mpMantissa = 24;
+    glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_MEDIUM_FLOAT, mpRange, &mpMantissa);
+    mediumpIsFp16_ = mpMantissa < 24;
+    GLESLOG("mediump precision: mantissa=%d range=[%d,%d] fp16=%d", mpMantissa, mpRange[0],
+            mpRange[1], mediumpIsFp16_ ? 1 : 0);
+  }
   hasBufferStorage_ = glBufferStorageExt_ && exts &&
                       std::strstr(exts, "GL_EXT_buffer_storage") != nullptr;
   // Hardware Variable Rate Shading: prefer standard GL_EXT_fragment_shading_rate (with explicit
@@ -292,7 +312,6 @@ bool Gles3Backend::InitEgl() {
       vrsKind = "failed";
     }
   }
-
   // Mali GPUs expose zero vertex shader storage blocks, but do support texture
   // buffers (GL_EXT_texture_buffer). Use samplerBuffer for guest vertex fetch.
   GLint maxVertexSSBOs = 1;
@@ -318,6 +337,28 @@ bool Gles3Backend::InitEgl() {
 
   glGenVertexArrays(1, &emptyVao_);
   glBindVertexArray(emptyVao_);
+
+  // GPU frame-time timer query (EXT_disjoint_timer_query), if exposed.
+  // Default OFF: Mali r38 driver timer queries tank frame rate (~430->150 swaps
+  // in A/B), so only enable with bs1_gputimer.trig for short measurement runs.
+  {
+    const bool timerTrig =
+        access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_gputimer.trig", F_OK) == 0;
+    const char* exts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    if (timerTrig && exts && std::strstr(exts, "GL_EXT_disjoint_timer_query") != nullptr) {
+      s_glBeginQueryEXT = reinterpret_cast<PFNGLBEGINQUERYEXTPROC>(
+          eglGetProcAddress("glBeginQueryEXT"));
+      s_glEndQueryEXT =
+          reinterpret_cast<PFNGLENDQUERYEXTPROC>(eglGetProcAddress("glEndQueryEXT"));
+      s_glGetQueryObjectuivEXT = reinterpret_cast<PFNGLGETQUERYOBJECTUIVEXTPROC>(
+          eglGetProcAddress("glGetQueryObjectuivEXT"));
+      if (s_glBeginQueryEXT && s_glEndQueryEXT && s_glGetQueryObjectuivEXT) {
+        glGenQueries(2, gpuQueries_);
+        gpuTimerOk_ = gpuQueries_[0] != 0 && gpuQueries_[1] != 0;
+      }
+    }
+    GLESLOG("GPU timer query: %s", gpuTimerOk_ ? "ok" : "unavailable");
+  }
   glGenFramebuffers(1, &drawFbo_);
   glGenFramebuffers(1, &resolveFbo_);
 
@@ -499,10 +540,40 @@ void Gles3Backend::ShutdownOnGpuThread() {
 bool Gles3Backend::BeginFrame(uint64_t frame) {
   UpdatePendingSurface();
   shaders_.PollCompleted();
-  gpuProfActive_ = false;
+  if (gpuTimerOk_) {
+    for (int i = 0; i < 2; ++i) {
+      if (!gpuPending_[i]) continue;
+      GLuint available = 0;
+      s_glGetQueryObjectuivEXT(gpuQueries_[i], kGlQueryResultAvailableExt, &available);
+      if (available != 0u) {
+        GLuint elapsedNs = 0;
+        s_glGetQueryObjectuivEXT(gpuQueries_[i], kGlQueryResultExt, &elapsedNs);
+        const double ms = static_cast<double>(elapsedNs) * 1e-6;
+        // Ignore disjoint/outlier samples (driver resets on clock throttling events).
+        if (ms > 0.0 && ms < 100.0) {
+          ++gpuStats_.samples;
+          gpuStats_.totalMs += ms;
+          if (ms > gpuStats_.maxMs) gpuStats_.maxMs = ms;
+        }
+        gpuPending_[i] = false;
+      }
+    }
+    if (gpuActiveIdx_ < 0) {
+      for (int i = 0; i < 2; ++i) {
+        if (!gpuPending_[i]) {
+          s_glBeginQueryEXT(kGlTimeElapsedExt, gpuQueries_[i]);
+          gpuActiveIdx_ = i;
+          break;
+        }
+      }
+    }
+  }
+  gpuProfActive_ =
+      access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_gpuprof.trig", F_OK) == 0;
   resolveDumpActive_ = false;
   frameResolves_ = 0;
-  sampleDrawBreak_ = false;
+  sampleDrawBreak_ =
+      access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_drawbreak.trig", F_OK) == 0;
   lastResolveKey_ = ResolveKey{};
   drawsSinceResolve_ = 0;
   lastResolveDestBase_ = 0;
@@ -814,6 +885,17 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   const bool isAlphaBlended = (bc0 == 0x07060706u || bc0 == 0x01060106u || bc0 == 0x07010701u);
   const bool isDepthWriteOff = ((regs[kRegDepthControl] & 4u) == 0u);
   bool forceHighp = (psH != 0 && !ps->writesDepth && isAlphaBlended && isDepthWriteOff);
+  // HDR 3D scene lighting must run in FP32 on true-FP16-mediump hardware (Mali):
+  // BioShock's light-matrix constants include ~1e-5 terms that quantize/flush
+  // in FP16 (min normal 6.1e-05), collapsing light cones and darkening rooms.
+  // Adreno reports a 24-bit mediump mantissa (FP32-backed) and is unaffected.
+  if (!forceHighp && psH != 0 && !ps->writesDepth && !rectangles && mediumpIsFp16_) {
+    const uint32_t rawFmt0 = (regs[kRegColorInfo0] >> 16) & 0xFu;
+    const uint32_t canonFmt0 = (rawFmt0 == 12u) ? 3u : (rawFmt0 == 10u) ? 2u
+                                   : (rawFmt0 == 1u)  ? 0u
+                                                      : rawFmt0;
+    if (canonFmt0 == 3u || canonFmt0 == 5u || canonFmt0 == 7u) forceHighp = true;
+  }
   if (psH != 0 && !ps->writesDepth && !forceHighp) {
     for (const XenosGlsl::TextureFetch& fetch : ps->textureFetches) {
       if (fetch.dimension != 3u) {
@@ -1168,6 +1250,15 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   // Bind textures & configure hardware GL_TEXTURE_SWIZZLE_RGBA + texSize/texScale/texBias/texFlags
   const uint32_t curWriteSeq = resources_.CurrentWriteSeq();
   bool drawConstModified = false;
+  // No GL_EXT_depth_clamp (Mali-G78 r38): emulate the guest's clip-disable bit by
+  // clamping the vertex shader's clip-space Z to [0, w] for that draw.
+  const bool emulateDepthClamp = !hasDepthClamp_ && ((clipCtrl >> 16) & 1u) != 0;
+  const uint32_t clampFlags0 =
+      (drawConst_.flags[0] & ~0x20000u) | (emulateDepthClamp ? 0x20000u : 0u);
+  if (clampFlags0 != drawConst_.flags[0]) {
+    drawConst_.flags[0] = clampFlags0;
+    drawConstModified = true;
+  }
   auto swizEnum = [](uint32_t sel) -> GLint {
     switch (sel & 7u) {
       case 0: return GL_RED;
@@ -1531,9 +1622,16 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
             drawConst_.texBias[fetch.slot][2], drawConst_.texBias[fetch.slot][3],
             drawConst_.texFlags[fetch.slot >> 2u][fetch.slot & 3u]);
       }
-      // Dump first 6 mapped PS float constants for blended / post-process / depth-sampling passes
-      if (blendControls[0] != 0x00010001u || rectangles) {
-        const size_t n = ps->constantMap.empty() ? 8u : std::min<size_t>(ps->constantMap.size(), 8u);
+      // Dump mapped PS float constants for blended / post-process / depth-sampling passes.
+      // Frame dumps are one-frame diagnostics: include opaque draws too (up to 32 mapped) so
+      // light constants for scene materials can be inspected (BS1 darkness investigation).
+      if (blendControls[0] != 0x00010001u || rectangles || diagFile_) {
+        const size_t n = ps->constantMap.empty()
+                             ? 8u
+                             : std::min<size_t>(ps->constantMap.size(),
+                                                (blendControls[0] != 0x00010001u || rectangles)
+                                                    ? 8u
+                                                    : 32u);
         for (size_t ci = 0; ci < n; ++ci) {
           const uint32_t regIdx = ps->constantMap.empty() ? static_cast<uint32_t>(ci) : ps->constantMap[ci];
           const float* fv = reinterpret_cast<const float*>(&regs[kRegPixelConstants + regIdx * 4u]);
@@ -1607,39 +1705,66 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     return (v + uboAlign_ - 1u) & ~(uboAlign_ - 1u);
   };
 
+  // Compare mapped constants in place first; only gather into the packed staging
+  // buffer when dirty (the gather+memcmp pair double-touched the same bytes per draw).
+  auto packedEqual = [](const uint16_t* cmap, size_t n, const void* rawBase,
+                        const void* lastPacked) {
+    const auto* raw = static_cast<const uint8_t*>(rawBase);
+    const auto* last = static_cast<const uint8_t*>(lastPacked);
+    for (size_t i = 0; i < n; ++i) {
+      if (std::memcmp(raw + static_cast<size_t>(cmap[i]) * 16u, last + i * 16u, 16) != 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto gatherPacked = [](const uint16_t* cmap, size_t n, const void* rawBase, void* dst) {
+    const auto* raw = static_cast<const uint8_t*>(rawBase);
+    auto* out = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) {
+      std::memcpy(out + i * 16u, raw + static_cast<size_t>(cmap[i]) * 16u, 16);
+    }
+  };
+
   size_t vsBytes = 0;
   const void* vsSrc = nullptr;
+  bool vsDirty = false;
   if (vs->constantMap.empty()) {
     vsBytes = 256u * 16u;
     vsSrc = &regs[kRegVertexConstants];
+    vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
+              std::memcmp(lastVsFloats_, vsSrc, vsBytes) != 0;
   } else {
     const size_t n = std::min<size_t>(vs->constantMap.size(), 256u);
-    for (size_t i = 0; i < n; ++i) {
-      std::memcpy(&packedVsFloats_[i * 4], &regs[kRegVertexConstants + vs->constantMap[i] * 4u], 16);
-    }
     vsBytes = n * 16u;
-    vsSrc = packedVsFloats_;
+    vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
+              !packedEqual(vs->constantMap.data(), n, &regs[kRegVertexConstants], lastVsFloats_);
+    if (vsDirty) {
+      gatherPacked(vs->constantMap.data(), n, &regs[kRegVertexConstants], packedVsFloats_);
+      vsSrc = packedVsFloats_;
+    }
   }
-  bool vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
-                 (vsBytes > 0 && std::memcmp(lastVsFloats_, vsSrc, vsBytes) != 0);
 
   size_t psBytes = 0;
   const void* psSrc = nullptr;
+  bool psDirty = false;
   if (psH) {
     if (ps->constantMap.empty()) {
       psBytes = 256u * 16u;
       psSrc = &regs[kRegPixelConstants];
+      psDirty = !psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
+                std::memcmp(lastPsFloats_, psSrc, psBytes) != 0;
     } else {
       const size_t n = std::min<size_t>(ps->constantMap.size(), 256u);
-      for (size_t i = 0; i < n; ++i) {
-        std::memcpy(&packedPsFloats_[i * 4], &regs[kRegPixelConstants + ps->constantMap[i] * 4u], 16);
-      }
       psBytes = n * 16u;
-      psSrc = packedPsFloats_;
+      psDirty = !psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
+                !packedEqual(ps->constantMap.data(), n, &regs[kRegPixelConstants], lastPsFloats_);
+      if (psDirty) {
+        gatherPacked(ps->constantMap.data(), n, &regs[kRegPixelConstants], packedPsFloats_);
+        psSrc = packedPsFloats_;
+      }
     }
   }
-  bool psDirty = psH != 0 && (!psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
-                              (psBytes > 0 && std::memcmp(lastPsFloats_, psSrc, psBytes) != 0));
 
   constexpr size_t kBoolsBytes = 40u * 4u;
   bool boolsDirty =
@@ -1665,7 +1790,12 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       uboHalfFence_[uboHalf_] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
       uboHalf_ ^= 1;
       if (uboHalfFence_[uboHalf_]) {
+        const auto fenceT0 = std::chrono::steady_clock::now();
         glClientWaitSync(uboHalfFence_[uboHalf_], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+        fenceWaitMs_ +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fenceT0)
+                .count();
+        ++fenceWaits_;
         glDeleteSync(uboHalfFence_[uboHalf_]);
         uboHalfFence_[uboHalf_] = nullptr;
       }
@@ -1686,6 +1816,18 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     psDirty = (psH != 0);
     boolsDirty = true;
     drawDirty = true;
+  }
+
+  // Ring-wrap above can force dirty after the clean compare skipped the gather.
+  if (vsDirty && !vsSrc && !vs->constantMap.empty()) {
+    const size_t n = std::min<size_t>(vs->constantMap.size(), 256u);
+    gatherPacked(vs->constantMap.data(), n, &regs[kRegVertexConstants], packedVsFloats_);
+    vsSrc = packedVsFloats_;
+  }
+  if (psDirty && !psSrc && psH && !ps->constantMap.empty()) {
+    const size_t n = std::min<size_t>(ps->constantMap.size(), 256u);
+    gatherPacked(ps->constantMap.data(), n, &regs[kRegPixelConstants], packedPsFloats_);
+    psSrc = packedPsFloats_;
   }
 
   const size_t vsSlot = vsDirty ? alignUp(std::max<size_t>(vsBytes, 16u)) : 0u;
@@ -1902,7 +2044,12 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       indexHalfFence_[indexHalf_] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
       indexHalf_ ^= 1;
       if (indexHalfFence_[indexHalf_]) {
+        const auto fenceT0 = std::chrono::steady_clock::now();
         glClientWaitSync(indexHalfFence_[indexHalf_], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+        fenceWaitMs_ +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fenceT0)
+                .count();
+        ++fenceWaits_;
         glDeleteSync(indexHalfFence_[indexHalf_]);
         indexHalfFence_[indexHalf_] = nullptr;
       }
@@ -1968,7 +2115,12 @@ void Gles3Backend::UploadUboPresent(const PresentParamsCpu& pp) {
       uboHalfFence_[uboHalf_] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
       uboHalf_ ^= 1;
       if (uboHalfFence_[uboHalf_]) {
+        const auto fenceT0 = std::chrono::steady_clock::now();
         glClientWaitSync(uboHalfFence_[uboHalf_], GL_SYNC_FLUSH_COMMANDS_BIT, 500000000ULL);
+        fenceWaitMs_ +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fenceT0)
+                .count();
+        ++fenceWaits_;
         glDeleteSync(uboHalfFence_[uboHalf_]);
         uboHalfFence_[uboHalf_] = nullptr;
       }
@@ -2241,17 +2393,18 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
 
         // Hardware direct texture copy fast path (GLES 3.2 core glCopyImageSubData):
         // skips FBO switch, state invalidation, shader/UBO bind, and full-screen draw!
-        // When resolving an unclamped GL_RGBA16F surface or biased surface to a clamped UNORM/SNORM
-        // format, run ResolveCopyProgram so clamping happens BEFORE bilinear filtering & sampling.
+        // Exponent bias / clamp are deferred to sample time (folded into
+        // texScale/texBias/texFlags in bindStageTextures). Forcing the shader-copy
+        // path for clamped float/biased resolves (v0.0.8.2) dropped the direct
+        // rate from ~94% to ~42% on Mali-G78 and re-invalidated all GL state for
+        // the following draw; on-device A/B (docs/34) restored direct copy here.
         const int32_t srcX0 = static_cast<int32_t>(std::lround(hostX0));
         const int32_t srcY0 = static_cast<int32_t>(std::lround(hostY0));
         const bool boundsOk = srcX0 >= 0 && srcY0 >= 0 &&
             static_cast<uint32_t>(srcX0) + hostW <= srcW &&
             static_cast<uint32_t>(srcY0) + hostH <= srcH;
 
-        const bool needShaderClamp =
-            !fromDepth && clampModeI != 0u && (dstFmt == GL_RGBA16F || expBias != 0);
-        const bool canDirectCopy = boundsOk && !needShaderClamp;
+        const bool canDirectCopy = boundsOk;
         if (diagFile_) {
           std::fprintf(static_cast<FILE*>(diagFile_),
                        "RESOLVE #%u fromD=%d src=%ux%u(fmt=0x%x) dst=0x%08x dstInfo=0x%08x "
@@ -2262,6 +2415,135 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
                        drawsBeforeResolve);
         }
 
+        // BS1 diagnostic (trig-gated): read back full-screen RGBA8 resolves to
+        // check whether lighting-slot textures (e.g. material slot 6) are black.
+        auto maybeReadback = [&](Gles3Resources::Resolved* dst) {
+          static uint32_t s_rbCount = 0;
+          static uint32_t s_depthCount = 0;
+          static std::vector<uint32_t> s_seenDsts;
+          if (!dst || width < 640u || height < 360u ||
+              access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_readback.trig",
+                     F_OK) != 0) {
+            return;
+          }
+          const bool firstSeeing =
+              std::find(s_seenDsts.begin(), s_seenDsts.end(), destBase) == s_seenDsts.end();
+          if (firstSeeing) s_seenDsts.push_back(destBase);
+          const bool takeSample =
+              fromDepth ? (s_depthCount++ < 300u)
+                        : (firstSeeing || ((++s_rbCount % 30u) == 0u && s_rbCount <= 6000u));
+          if (!takeSample) {
+            return;
+          }
+          static std::vector<uint8_t> s_rbBuf;
+          static GLuint s_rbFbo = 0;
+          static GLuint s_scratchTex = 0;
+          const size_t npix = static_cast<size_t>(dst->width) * dst->height;
+          s_rbBuf.assign(npix * 4u, 0);
+          if (!s_rbFbo) glGenFramebuffers(1, &s_rbFbo);
+          GLint prevFbo = 0;
+          glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+          GLint prevPack = 1;
+          glGetIntegerv(GL_PACK_ALIGNMENT, &prevPack);
+          glBindFramebuffer(GL_FRAMEBUFFER, s_rbFbo);
+          bool attached = false;
+          if (fromDepth) {
+            // Depth textures are not color-renderable: convert via the resolve
+            // copy shader (params.w=1 replicates depth into RGB) into scratch.
+            if (!s_scratchTex) {
+              glActiveTexture(GL_TEXTURE31);
+              glGenTextures(1, &s_scratchTex);
+              glBindTexture(GL_TEXTURE_2D, s_scratchTex);
+              glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1280, 720);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+              glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                   s_scratchTex, 0);
+            const GLenum db = GL_COLOR_ATTACHMENT0;
+            glDrawBuffers(1, &db);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_STENCIL_TEST);
+            glDisable(GL_CULL_FACE);
+            glDisablei(GL_BLEND, 0);
+            glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glViewport(0, 0, static_cast<GLsizei>(dst->width),
+                       static_cast<GLsizei>(dst->height));
+            PresentParamsCpu pp{};
+            pp.uvRect[0] = 0.0f;
+            pp.uvRect[1] = 0.0f;
+            pp.uvRect[2] = 1.0f;
+            pp.uvRect[3] = 1.0f;
+            pp.params[0] = 0.0f;
+            pp.params[1] = 1.0f;
+            pp.params[2] = 0.0f;
+            pp.params[3] = 1.0f;
+            UploadUboPresent(pp);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, dst->tex);
+            glBindSampler(0, resources_.NearestClampSampler());
+            glUseProgram(shaders_.ResolveCopyProgram());
+            glBindVertexArray(emptyVao_);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            attached = true;
+            std::memset(boundTex_, 0, sizeof(boundTex_));
+            std::memset(boundSampler_, 0, sizeof(boundSampler_));
+            lastProg_ = 0;
+          } else {
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->tex,
+                                   0);
+            const GLenum db = GL_COLOR_ATTACHMENT0;
+            glDrawBuffers(1, &db);
+            attached = true;
+          }
+          if (attached) {
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glReadPixels(0, 0, static_cast<GLsizei>(dst->width),
+                         static_cast<GLsizei>(dst->height), GL_RGBA, GL_UNSIGNED_BYTE,
+                         s_rbBuf.data());
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+          }
+          glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+          glPixelStorei(GL_PACK_ALIGNMENT, prevPack);
+          stateDirty_ = true;
+          drawFboBound_ = false;
+          std::memset(lastFboColor_, 0, sizeof(lastFboColor_));
+          lastFboDepth_ = 0;
+          double sum[4] = {0, 0, 0, 0};
+          for (size_t i = 0; i < npix; ++i) {
+            for (int c = 0; c < 4; ++c) sum[c] += s_rbBuf[i * 4 + c];
+          }
+          GLESLOG("RES-READBACK dst=0x%08x %ux%u host%ux%u fmt=0x%x depth=%d exp=%d clamp=%u mean=(%.1f,%.1f,%.1f,%.1f)",
+                  destBase, width, height, dst->width, dst->height, dst->internalFormat,
+                  fromDepth ? 1 : 0, expBias, clampModeI,
+                  npix ? sum[0] / npix : 0, npix ? sum[1] / npix : 0, npix ? sum[2] / npix : 0,
+                  npix ? sum[3] / npix : 0);
+          // BS1 diagnostic: dump sampled image per destination as PPM (overwrite latest).
+          {
+            static std::vector<uint32_t> s_dumped;
+            if (std::find(s_dumped.begin(), s_dumped.end(), destBase) == s_dumped.end()) {
+              s_dumped.push_back(destBase);
+            }
+            if (std::find(s_dumped.begin(), s_dumped.end(), destBase) != s_dumped.end()) {
+              char path[128];
+              std::snprintf(path, sizeof(path),
+                            "/sdcard/Android/data/com.bioshock1.recomp/files/bs1_rb_%08x_%s.ppm",
+                            destBase, fromDepth ? "depth" : "color");
+              if (FILE* fp = std::fopen(path, "wb")) {
+                std::fprintf(fp, "P6\n%u %u\n255\n", dst->width, dst->height);
+                for (size_t i = 0; i < npix; ++i) {
+                  std::fwrite(&s_rbBuf[i * 4], 1, 3, fp);
+                }
+                std::fclose(fp);
+                GLESLOG("RES-READBACK-DUMP wrote %s", path);
+              }
+            }
+          }
+        };
         // If this exact (srcTex, srcX0, srcY0, hostW, hostH) was ALREADY copied into dst->tex
         // and srcTex has received zero draws/clears since then (e.g. #49 after 19 bloom draws into
         // other targets), skip the redundant glCopyImageSubData!
@@ -2278,6 +2560,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
               dst->rbSwapped != prevRb || dst->expBias != prevExp || dst->clampMode != prevClamp) {
             ++resolveGen_;
           }
+          maybeReadback(dst);
           didAny = true;
         } else {
         if (fromDepth) ++resolveStats_.depth;
@@ -2384,6 +2667,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
                                dst->tex, GL_TEXTURE_2D, 0, 0, 0, 0,
                                static_cast<GLsizei>(hostW), static_cast<GLsizei>(hostH), 1);
           }
+          maybeReadback(dst);
           didAny = true;
           }
         } else {
@@ -2618,19 +2902,85 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
 void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fbHeight,
                                   bool useLanczos, bool letterbox, bool vsync,
                                   const uint32_t* gammaLut, uint64_t gammaVersion, bool hasGamma) {
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (lastPresentValid_) {
+      const double ms = std::chrono::duration<double, std::milli>(now - lastPresent_).count();
+      uint32_t b = 6;
+      if (ms < 12.5) b = 0;
+      else if (ms < 20.0) b = 1;
+      else if (ms < 30.0) b = 2;
+      else if (ms < 45.0) b = 3;
+      else if (ms < 70.0) b = 4;
+      else if (ms < 120.0) b = 5;
+      ++frameStats_.buckets[b];
+      ++frameStats_.frames;
+      if (ms > frameStats_.maxMs) frameStats_.maxMs = ms;
+    }
+    lastPresent_ = now;
+    lastPresentValid_ = true;
+  }
   FlushPendingResolve();
   SetShadingRate(0x96A6u);
   UpdatePendingSurface();
   if (surface_ == EGL_NO_SURFACE) return;
 
-  if (vsync != currentVsync_) {
-    currentVsync_ = vsync;
-    eglSwapInterval(display_, vsync ? 1 : 0);
+  // A/B lever (bs1_noswapblock.trig): non-blocking swap (interval 0) — guest
+  // vblank (60Hz) still paces submission; SurfaceFlinger queue depth provides
+  // exactly one frame of pipeline overlap if swap-blocking serializes us.
+  const bool effVsync =
+      vsync && access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_noswapblock.trig",
+                      F_OK) != 0;
+  if (effVsync != currentVsync_) {
+    currentVsync_ = effVsync;
+    eglSwapInterval(display_, effVsync ? 1 : 0);
   }
 
   const Gles3Resources::Resolved* fb = resources_.ResolvedAt(fbAddr);
   if (!fb) fb = resources_.LastFrontbuffer();
   if (!fb || !fb->tex) return;
+
+  // BS1 diagnostic (trig-gated): frontbuffer + gamma LUT readback at present time.
+  {
+    static uint32_t s_presCount = 0;
+    if (++s_presCount % 30u == 0u && s_presCount <= 3000u &&
+        access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_readback.trig", F_OK) == 0) {
+      static std::vector<uint8_t> s_presBuf;
+      static GLuint s_presFbo = 0;
+      const size_t npix = static_cast<size_t>(fb->width) * fb->height;
+      s_presBuf.assign(npix * 4u, 0);
+      if (!s_presFbo) glGenFramebuffers(1, &s_presFbo);
+      GLint prevFbo2 = 0;
+      glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo2);
+      glBindFramebuffer(GL_FRAMEBUFFER, s_presFbo);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fb->tex, 0);
+      const GLenum db2 = GL_COLOR_ATTACHMENT0;
+      glDrawBuffers(1, &db2);
+      glPixelStorei(GL_PACK_ALIGNMENT, 4);
+      glReadPixels(0, 0, static_cast<GLsizei>(fb->width), static_cast<GLsizei>(fb->height),
+                   GL_RGBA, GL_UNSIGNED_BYTE, s_presBuf.data());
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+      glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo2));
+      double sum[4] = {0, 0, 0, 0};
+      for (size_t i = 0; i < npix; ++i) {
+        for (int c = 0; c < 4; ++c) sum[c] += s_presBuf[i * 4 + c];
+      }
+      auto lutv = [&](int idx) -> float {
+        if (!gammaLut) return -1.0f;
+        return static_cast<float>((gammaLut[idx] >> 20) & 0x3FFu) / 1023.0f;
+      };
+      GLESLOG("PRES-READBACK fb=0x%08x %ux%u fmt=0x%x exp=%d clamp=%d mean=(%.1f,%.1f,%.1f,%.1f) "
+              "gammaLut[0]=%.3f [64]=%.3f [128]=%.3f [192]=%.3f [255]=%.3f hasGamma=%d",
+              fbAddr, fb->width, fb->height, fb->internalFormat, fb->expBias, fb->clampMode,
+              npix ? sum[0] / npix : 0, npix ? sum[1] / npix : 0, npix ? sum[2] / npix : 0,
+              npix ? sum[3] / npix : 0, lutv(0), lutv(64), lutv(128), lutv(192), lutv(255),
+              hasGamma ? 1 : 0);
+      stateDirty_ = true;
+      drawFboBound_ = false;
+      std::memset(lastFboColor_, 0, sizeof(lastFboColor_));
+      lastFboDepth_ = 0;
+    }
+  }
 
   if (hasGamma && gammaLut) {
     resources_.UpdateGammaLut(gammaLut, gammaVersion);
@@ -2752,6 +3102,11 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
   } else {
     glDrawArrays(GL_TRIANGLES, 0, 3);
     eglSwapBuffers(display_, surface_);
+  }
+  if (gpuTimerOk_ && gpuActiveIdx_ >= 0) {
+    s_glEndQueryEXT(kGlTimeElapsedExt);
+    gpuPending_[gpuActiveIdx_] = true;
+    gpuActiveIdx_ = -1;
   }
   g_android_custom_present_count.fetch_add(1, std::memory_order_relaxed);
   if (diagFile_) {

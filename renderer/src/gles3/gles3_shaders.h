@@ -66,6 +66,18 @@ class Gles3Shaders {
 
   uint32_t CompiledProgramCount() const { return static_cast<uint32_t>(programs_.size()); }
   uint32_t BinaryCacheHits() const { return binaryCacheHits_; }
+  struct TransStats {
+    uint32_t count = 0;
+    double totalMs = 0.0;
+    double maxMs = 0.0;
+  };
+  TransStats TakeTransStats() {
+    TransStats s{transCount_, transMs_, transMaxMs_};
+    transCount_ = 0;
+    transMs_ = 0.0;
+    transMaxMs_ = 0.0;
+    return s;
+  }
 
  private:
   struct ProgramKey {
@@ -168,6 +180,9 @@ class Gles3Shaders {
   GLuint resolveCopyProg_ = 0;
   uint32_t binaryCacheHits_ = 0;
   bool hasBinaryFormats_ = false;
+  uint32_t transCount_ = 0;
+  double transMs_ = 0.0;
+  double transMaxMs_ = 0.0;
 };
 
 }  // namespace bs1::renderer::gles3

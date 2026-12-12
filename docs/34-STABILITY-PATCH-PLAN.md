@@ -51,6 +51,60 @@ Evidence: the WIP `.so` was already staged into the installed APK (built at 23:2
 
 Working tree was restored from `C:\Users\dariu\AppData\Local\Temp\opencode\wip-backup` after every experiment. Screenshots: `bs1_game.png`, `bs1_ab_conditional.png`, `bs1_720p.png`, `bs1_ab_novrs.png`, `bs1_ab_selective.png`, `bs1_ab_control.png`, `bs1_ab_opaque.png`, `bs1_title2_opaque.png`, `bs1_nowhite_cube2.png`.
 
+## 1c. 720p performance A/B on the owner's SM-A366B (2026-11-26)
+
+CONTINUE save, Medical Pavilion, steady state at `RES: 720p`, measured with `PERF(10s)`:
+
+| Config | Swaps / 10 s | Present ms / 10 s | Draw ms / 10 s | Notes |
+|---|---|---|---|---|
+| `v0.0.8.2` baseline, Lanczos | ~421 (42 FPS) | 5453 | 3398 | ~551 draws/frame, ~31 resolves/frame, direct 4210/13051 (~32%) |
+| Bilinear present filter | ~419 | 5236 | 3655 | ~4% present improvement, no meaningful FPS gain — confirms historical finding |
+| VRS 4×2 (`0x96AA`) | ~351 (35 FPS) | 6086 | 3001 | **worse**; 2×2 is the sweet spot on Adreno 710 |
+| Selective mediump restored (`v15-mediump-safe`) + bilinear | ~450 (45 FPS) | 4456 | 4183 | +7% FPS, present down ~18% |
+| Selective mediump + Lanczos | ~433–444 (43–44 FPS) | 3795–4335 | 4297–4754 | kept Lanczos, still above baseline |
+
+The mediump change is the only worthwhile new lever: `xenos_glsl.cpp` translator tag `v15-mediump-safe`, `useMediump = pixel && !out.writesDepth`, with all WIP NaN guards (`mulL`/`mulL1`, clamp-before-scale, `isnan` sanitization) retained. Depth-writing shaders and the backend's `forceHighp` specializations remain FP32. No visual regression was observed in the CONTINUE room. This change is currently **uncommitted** pending owner sign-off.
+
+## 1d. Mali-G78 session (2026-12-08, SM-G998B) — rim term located and removed; +30% FPS
+
+Device: Galaxy S21 Ultra (Exynos 2100, Mali-G78, `s3tc=0 rgtc=0 vrs=0`). Installed build was stale `v0.0.7.6`; baseline below is the Nov-30 `v0.0.8.2`+mediump build at 540p CONTINUE/Medical Pavilion.
+
+**Rim (Fresnel) source — found.** A trigger-gated GLSL dump (`bs1_glsl.trig` in `Gles3Shaders::Intern`, zero cost when absent) captured all 114 PS shaders interned on-device. Classifying every `log2` operand by its defining expression: 178 sites are specular `pow(clamp(dot(N,H)))`, and exactly **2 shaders** compute the rim term `pow(clamp(1-|dot|), k)` — `exp2(k · log2(1-|dot|))` with the `1-|dot|` produced by a clamped vector ADD of `-abs(dotLane)` + `1.0`. In both, the factor feeds a `(1-f)` blend between light vectors, so grazing-angle fragments take the rim light colour (blue/white). Xenia ucode dumps (`_work/xenia-shaderdump`) show the identical `dp3 → add_sat → log·k → exp` idiom. Removal is translator-level (`xenos_glsl.cpp` `v16-fresneloff-mediump-safe`): per-register lane tracking (DP3 opcode **16**, not DP4/15) through `1-|dot| → log2 → mul → exp2`, forcing that EXP result to `0.0`. On-device logs confirm exactly 1 suppressed term in each of the 2 PS hashes and no false positives across sampled scene shaders. Caveat: neither shader drew in the Medical Pavilion or title frames captured that session, and the lighthouse intro load hung twice (known Issue 2 guest stall), so facade before/after still needs one intro capture.
+
+| Config (540p, same scene) | swaps/10s | direct resolves | draw ms/10s | tboUp/news per 10s |
+|---|---|---|---|---|
+| Nov-30 baseline | 320–336 (32–33 FPS) | 42% | ~4950 | 34k–74k / 4k–7k |
+| + direct-copy restore + bigger UBO/index rings | 378–393 (38–39 FPS) | 100% | ~4940 | unchanged |
+| + Mali VB ring streaming (above) | **396–430 (40–43 FPS)** | 100% | ~3950–4150 | ~12–600 / 0 |
+
+Draw-breakdown sampler (`bs1_drawbreak.trig`, new): `glDraw` submission 50% of draw CPU, setup 19%, VB 9%, tex 7%, UBO 6%. Present was already bilinear+aniso1 via Perf Mode (`main.cpp` forces both), despite the LANCZOS HUD pill showing the stored preference. Remaining stutter: guest load hangs (Issue 2, relaunch to clear) and first-run shader-cache purge after translator version bumps.
+
+## 1e. Stutter session (2026-12-08, SM-G998B) — measured frame pacing; hand bands are pre-existing
+
+New permanent `PERF(10s)` fields: `frame=[<12.5 <20 <30 <45 <70 <120 >=120ms] max=…`, `fence=waits/ms`, `texUp=n/ms(max=…)`, `trans=n/ms(max=…)`, `maxBatch=…`.
+
+| Scene state | Result |
+|---|---|
+| Static idle, 540p | 437/439 frames in 20–30ms bucket, fence waits 0.0ms, texUp 0 — pacing already clean |
+| Camera movement (swipes) | Frames spread 16–67ms; spikes correlate with first-use texture uploads (single-upload max 11–15ms pre-fix) and guest batch bursts (`maxBatch` 53–60ms), **not** fences (0.0ms) or shader translation (max ≤3.9ms) |
+| Present-spacing sleep experiment | **Reverted**: anchored at present entry it slept ~14ms before every swap; FPS fell 435→275 swaps/10s |
+
+Kept: UBO gather-skip (UBO section −15–20%), parallel row-chunk decode in `LinearizeLevel` (DXT/BC + uncompressed; typical large-upload max now ~2–5ms, occasional cube/alloc uploads during streaming still ~15–25ms), deferred clamp moved after scale/bias in `textureAdjust` (`v17-clampafter-mediump-safe`; poster-region luminance verified unchanged vs baseline, 35.4 vs 34.5).
+
+**Hand metal-banding** (owner report): dark navy bands across finger segments in all current-build captures, absent in the Nov-30 APK. Every Session-31/32 lever was A/B'd individually and then all-at-once via trigs (fresnel on, shader-clamp resolves, dedicated TBO, 16MB/4MB rings, original UBO gather, serial decode, clamp-after) — bands persisted in all configurations. A clean rebuild of HEAD+mediump source (stash bisect, objects deleted) also bands, byte-identical to the incremental rebuild; the Nov-30 `.so` therefore came from stale objects (the timestamp trap noted in Session 30) accidentally masking a pre-existing HEAD shading bug. Not introduced by Sessions 31–32; exact faulty draw/constant still needs per-draw isolation.
+
+## 1f. 60 FPS push (2026-12-09) — scaling ladder measured; 540p60 needs GPU cuts
+
+| Internal res | swaps/10s (idle scene) | FPS | Notes |
+|---|---|---|---|
+| 720p | ~294 | 29 | |
+| 540p | 420–448 | 42–45 | target of this push |
+| 480p (new preset) | 486–489 | 49 | |
+| 420p (new preset) | 513–552 | 51–55 | run was ThermalStatus 1 |
+| 360p | 598–601 | 60 (guest vblank cap) | buckets mostly 12.5–20ms |
+
+Fit: frame ≈ 9.6ms fixed + fill-proportional GPU. At 540p the GPU term (~13.7ms) plus fixed cost ≈ 23ms; reaching 16.7ms needs ~30% GPU reduction (resolve copies/light-pass fill) — coalescing the refraction resolve chain was already shown to cause feedback rainbows, so it is not a safe lever. Non-blocking swap (`bs1_noswapblock.trig`) changed nothing in-scene (432 swaps). `EXT_disjoint_timer_query` measurements are **not shippable** on the r38 Mali driver (enabling them collapsed FPS to ~15) and are now trig-gated default-off. Kept micro-opts: arm-watch-once in `ResolvedFor`, `EnsureRows` L1, Session-32 UBO-skip/parallel-decode. Recommendation: 420p for near-60, 360p for locked 60, 540p for quality at ~43–48 FPS depending on thermals.
+
 ## 2. Workstream A — visual fidelity
 
 ### A1. Blue speckles on the lighthouse facade (Mali, owner-visible, top priority)
@@ -68,6 +122,8 @@ Steps:
 3. One-shot `DXT-REAL`/`SKY-DIAG` instrumentation for that texture (block offset, format, byteswap mode, decoded pixel). Compare against the working D3D11 `renderer/src/render_resources.cpp::LinearLevelInto`.
 4. A/B toggles (one at a time): unconditional byteswap on/off, FP32 vs selective highp, resolve-defer on/off, texture-adjust clamp order. Keep only changes with a clear visual win and no FPS regression.
 5. Acceptance: zero blue speckles on the lighthouse facade at 360p/540p/720p, on both Adreno and Mali, with no new shadow/geometry artifacts.
+- **2026-11-30 A/B (`v16-nan-inf-safe` — REVERTED):** Reproduced the Medical Pavilion plant/door blue speckles on `SM-A366B` (`Adreno 710 V@0800.58`) and observed bloomed red/orange floor speckles + cyan/blue blobs in the owner's Odin 3 (`sun`) photo. Tested adding `sqrt(max(x, 0.0))`, `BS1_HIGHP` `safeExp2`/`safeRcp`/`safeRsq` clamping, and `isnan`/`isinf` fragment output sanitization in `xenos_glsl.cpp`; this caused an immediate crash/exit on `SM-A366B` launch. Reverted `xenos_glsl.cpp` back to `v15-mediump-safe` and reinstalled the reverted APK on `SM-A366B`.
+- **2026-12-08:** the guest rim/Fresnel term was located in exactly 2 PS shaders and removed in the translator (`v16-fresneloff-mediump-safe`); see §1d. Still to confirm on the lighthouse facade itself (intro load hung twice that session).
 
 ### A2. Garbled text / black textures (issues #5, #7 — not locally reproducible)
 Do **not** blind-patch for these. The WIP patch already targets the three most likely causes (DXT endian, clamp order, NaN). Required evidence:
@@ -75,6 +131,8 @@ Do **not** blind-patch for these. The WIP patch already targets the three most l
 - Reproduce with GLES3 at the reporter's exact device/resolution; compare `bs1_frame.txt` fetch records for the garbled font texture and black texture (base address, fmt, tiled flag, endian, swizzle, resolved-vs-guest flag).
 - Suggested mitigation if logs never arrive: document as device-specific and keep the conservative WIP fixes; do not add more speculative shader changes.
 - Owner's plan to deprecate the Vulkan backend removes the blurry/low-FPS half of #5; mirror that by hiding/removing the launcher `DRIVER` pill toggle once the custom GLES3 path is confirmed default everywhere.
+- **2026-11-26 log analysis (reporter ZIPs):** #5 is on `v0.0.6.4-mali-hotfix-experimental`, Adreno 650 with **`s3tc=0 rgtc=0`** (CPU DXT/BC decoder path), while the owner's Adreno 710 has `s3tc=1 s3tcSrgb=1 rgtc=1`. The reporter's text artifacts are **missing glyph quads** (letters removed entirely, remaining strokes correctly shaped), consistent with the volatile vertex-buffer refresh bug fixed in `v0.0.7.2`; the black boxes in #7 match the shadow-projector bug fixed in `v0.0.7.9`. #7 is **Snapdragon 680 / 4 GB**, not Snapdragon 870. All of the owner's A/B eliminations ran on the hardware-decoder path and do not clear the reporter's CPU-decode path. **Next:** ask both reporters to re-test on `v0.0.8.2` with fresh `EXPORT LOGS`.
+- **2026-11-30 log analysis (`0.0.8.2` on Issue #7, `garnet`):** SnizelDev's `0.0.8.2-experimental` log (`Xiaomi 23122PCD1G / garnet`, `Adreno 710 V@0615.73`, Android 13) also initializes with **`s3tc=0 s3tcSrgb=0 rgtc=0`** (`vbRing=1 vbRingTbo=0`, `ubo=1 idx=1`), and still exhibits vertex explosions, missing textures/low-poly models, pink water splash, and garbled UI. This confirms `s3tc=0 rgtc=0` + older Adreno driver (`V@0615.73` / SD870 / SD680) is the common denominator across #5 and #7.
 
 ### A3. Lighting / shadow follow-up (v0.0.8 per release notes)
 - Keep the `v0.0.7.9` invariants: direct `msaa=0` clears must not be stolen by wider targets; 4× fast-clear aliases only redirect to exact `pitch*2`; fresh depth targets and resolves initialized to `1.0` via `ClearDepthTextureOne`; dead menu/loading resolves evicted after 300+ idle frames; compressed DXT/BC fetches must not match stale resolved targets; target creation isolated on `GL_TEXTURE31`.
