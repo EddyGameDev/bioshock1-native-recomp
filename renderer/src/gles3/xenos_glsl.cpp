@@ -8,6 +8,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unistd.h>
 
 namespace {
 
@@ -70,6 +71,16 @@ struct Translator {
   bool usesHuge = false;
   bool usesMulL = false;
   bool usesMulL1 = false;
+
+  // Fresnel/rim term tracking: lanes holding dp3 result, clamp(1-|dot|), log2 of that,
+  // and log*exponent. The closing scalar EXP of a powMask lane is the guest rim term
+  // pow(1-|NdotV|, k); it is forced to 0 (see case 14 in Alu).
+  uint8_t dotMask_[32] = {};
+  uint8_t fresMask_[32] = {};
+  uint8_t logMask_[32] = {};
+  uint8_t powMask_[32] = {};
+  uint32_t fresnelSuppressed_ = 0;
+  bool suppressFresnel_ = true;  // cleared by bs1_fresnel_on.trig (A/B testing)
 
   Translator(const std::vector<uint32_t>& w, bool p) : words(w), pixel(p) {}
 
@@ -309,6 +320,15 @@ struct Translator {
     curAluInterpReads = 0;
     const bool vectorTakesThree =
         vectorOpcode == 11u || (vectorOpcode >= 12u && vectorOpcode <= 14u) || vectorOpcode == 17u;
+    // Fresnel-rim detection (state from previous instructions; this instruction's
+    // vector+scalar pipes read operands before either writes, as on Xenos).
+    const uint32_t sLaneSelA = vectorTakesThree ? 2u : 3u;
+    const uint32_t sLaneSelB = vectorTakesThree ? 3u : 0u;
+    const uint32_t sLaneA = (sLaneSelA + ((swizzle3 >> (sLaneSelA * 2u)) & 3u)) & 3u;
+    const uint32_t sLaneB = (sLaneSelB + ((swizzle3 >> (sLaneSelB * 2u)) & 3u)) & 3u;
+    const uint32_t sLaneS = (3u + ((swizzle3 >> 6) & 3u)) & 3u;
+    const bool expIsFresnel = scalarOpcode == 14u && temp3 && !(reg3 & 0x40u) &&
+                              ((powMask_[reg3 & 0x1Fu] >> sLaneS) & 1u) != 0u;
     const bool vectorUsesB =
         vectorOpcode != 8u && vectorOpcode != 9u && vectorOpcode != 10u && vectorOpcode != 19u;
     std::string a, b, c;
@@ -445,7 +465,16 @@ struct Translator {
         case 11: scalar = Format("fract(%s)", s1.c_str()); break;
         case 12: scalar = Format("trunc(%s)", s1.c_str()); break;
         case 13: scalar = Format("floor(%s)", s1.c_str()); break;
-        case 14: usesSafeExp2 = true; scalar = Format("safeExp2(%s)", s1.c_str()); break;
+        case 14:
+          if (expIsFresnel && suppressFresnel_) {
+            // Guest rim term pow(1-|dot|, k): source of the blue/white speckles.
+            scalar = "0.0";
+            ++fresnelSuppressed_;
+          } else {
+            usesSafeExp2 = true;
+            scalar = Format("safeExp2(%s)", s1.c_str());
+          }
+          break;
         case 15:
         case 16: usesHuge = true; scalar = Format("(%s > 0.0 ? log2(%s) : -kHuge)", s1.c_str(), s1.c_str()); break;
         case 17: usesHuge = true; usesSafeRcp = true; scalar = Format("(%s == 0.0 ? kHuge : safeRcp(%s))", s1.c_str(), s1.c_str()); break;
@@ -570,6 +599,83 @@ struct Translator {
                   BroadcastScalar("1.0", m.size()).c_str()));
     }
 
+    // Fresnel chain mask maintenance (computed from pre-instruction masks).
+    {
+      auto vecSrcLane = [](uint32_t swizzle, uint32_t i) -> uint32_t {
+        return (i + ((swizzle >> (i * 2u)) & 3u)) & 3u;
+      };
+      const uint32_t mulscTemp =
+          (scalarOpcode & 1u) | (static_cast<uint32_t>(temp3) << 1) | (swizzle3 & 0x3Cu);
+      uint8_t addDotV = 0, addFresV = 0, addPowV = 0;
+      uint8_t addFresS = 0, addLogS = 0, addPowS = 0;
+      const bool scaIsMulsc = scalarOpcode == 42u || scalarOpcode == 43u;
+      const bool scaIsConstSub = scalarOpcode >= 46u && scalarOpcode <= 47u;
+      if (vectorOpcode == 15u || vectorOpcode == 16u) {  // DP4 / DP3
+        addDotV = static_cast<uint8_t>(vectorMask);
+      }
+      if (vectorOpcode == 0u && vectorClamp && temp1 && !(reg1 & 0x40u) && !temp2 && negate1 &&
+          (reg1 & 0x80u) != 0u) {
+        for (uint32_t i = 0; i < 4u; ++i) {
+          if ((vectorMask & (1u << i)) == 0u) continue;
+          if ((dotMask_[reg1 & 0x1Fu] >> vecSrcLane(swizzle1, i)) & 1u) {
+            addFresV |= static_cast<uint8_t>(1u << i);
+          }
+        }
+      }
+      if ((vectorOpcode == 1u || vectorOpcode == 11u)) {
+        for (uint32_t i = 0; i < 4u; ++i) {
+          if ((vectorMask & (1u << i)) == 0u) continue;
+          const bool fromLog =
+              (temp1 && !(reg1 & 0x40u) &&
+               ((logMask_[reg1 & 0x1Fu] >> vecSrcLane(swizzle1, i)) & 1u)) ||
+              (temp2 && !(reg2 & 0x40u) &&
+               ((logMask_[reg2 & 0x1Fu] >> vecSrcLane(swizzle2, i)) & 1u));
+          if (fromLog) addPowV |= static_cast<uint8_t>(1u << i);
+        }
+      }
+      if ((scalarOpcode == 15u || scalarOpcode == 16u) && temp3 && !(reg3 & 0x40u) &&
+          ((fresMask_[reg3 & 0x1Fu] >> sLaneS) & 1u)) {
+        addLogS = static_cast<uint8_t>(scalarMask);
+      }
+      if (scalarOpcode == 2u && temp3 && !(reg3 & 0x40u)) {
+        const uint8_t lm = logMask_[reg3 & 0x1Fu];
+        if (((lm >> sLaneA) & 1u) || ((lm >> sLaneB) & 1u)) {
+          addPowS = static_cast<uint8_t>(scalarMask);
+        }
+      }
+      if (scaIsConstSub && negate3 && absoluteConstants && !(mulscTemp & 0x40u) &&
+          ((dotMask_[mulscTemp & 0x1Fu] >> (swizzle3 & 3u)) & 1u)) {
+        addFresS = static_cast<uint8_t>(scalarMask);
+      }
+      if (scaIsMulsc && !(mulscTemp & 0x40u) &&
+          ((logMask_[mulscTemp & 0x1Fu] >> (swizzle3 & 3u)) & 1u)) {
+        addPowS = static_cast<uint8_t>(scalarMask);
+      }
+      auto clearLanes = [&](uint32_t reg, uint32_t mask) {
+        const uint32_t r = reg & 0x1Fu;
+        dotMask_[r] &= static_cast<uint8_t>(~mask);
+        fresMask_[r] &= static_cast<uint8_t>(~mask);
+        logMask_[r] &= static_cast<uint8_t>(~mask);
+        powMask_[r] &= static_cast<uint8_t>(~mask);
+      };
+      if (!exported) {
+        if (vectorMask != 0u) clearLanes(vectorDest, vectorMask);
+        if (scalarMask != 0u) clearLanes(scalarDest, scalarMask);
+        if (vectorMask != 0u) {
+          const uint32_t r = vectorDest & 0x1Fu;
+          dotMask_[r] |= addDotV;
+          fresMask_[r] |= addFresV;
+          powMask_[r] |= addPowV;
+        }
+        if (scalarMask != 0u) {
+          const uint32_t r = scalarDest & 0x1Fu;
+          fresMask_[r] |= addFresS;
+          logMask_[r] |= addLogS;
+          powMask_[r] |= addPowS;
+        }
+      }
+    }
+
     if (isPredicated) {
       --indent;
       Line("}");
@@ -582,6 +688,9 @@ struct Translator {
 
   void FetchWrite(uint32_t destReg, uint32_t swizzle, const std::string& fetched,
                   bool isPredicated = false) {
+    // A fetch overwrite breaks any fresnel chain through this register.
+    dotMask_[destReg & 0x1Fu] = fresMask_[destReg & 0x1Fu] = logMask_[destReg & 0x1Fu] =
+        powMask_[destReg & 0x1Fu] = 0;
     uint8_t written = 0;
     for (uint32_t i = 0; i < 4; ++i) {
       const uint32_t selector = (swizzle >> (i * 3)) & 7u;
@@ -1385,6 +1494,7 @@ struct Translator {
       const auto savedTexFetches = out.textureFetches;
       const bool savedDepth = out.writesDepth;
       const bool savedKill = out.usesKill;
+      const uint32_t savedFresnel = fresnelSuppressed_;
       const std::string savedProblem = out.problem;
 
       auto restoreState = [&]() {
@@ -1422,6 +1532,11 @@ struct Translator {
         usesHuge = false;
         usesMulL = false;
         usesMulL1 = false;
+        std::memset(dotMask_, 0, sizeof(dotMask_));
+        std::memset(fresMask_, 0, sizeof(fresMask_));
+        std::memset(logMask_, 0, sizeof(logMask_));
+        std::memset(powMask_, 0, sizeof(powMask_));
+        fresnelSuppressed_ = savedFresnel;
         out.vertexFetches = savedVtxFetches;
         out.textureFetches = savedTexFetches;
         out.writesDepth = savedDepth;
@@ -1577,7 +1692,7 @@ void SetVertexTextureBuffers(bool enabled) { g_vertexTextureBuffers = enabled; }
 bool VertexTextureBuffers() { return g_vertexTextureBuffers; }
 
 uint64_t Version() {
-  static const char* const tag = "bs1-xenos-glsl-es320-v19-cube-fix";
+  static const char* const tag = "bs1-xenos-glsl-es320-v20-cube-fresneloff";
   uint64_t hash = 14695981039346656037ULL;
   for (const char* p = tag; *p; ++p) {
     hash ^= static_cast<unsigned char>(*p);
@@ -1587,7 +1702,10 @@ uint64_t Version() {
 }
 
 Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
+  static const bool s_suppressFresnel =
+      access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_fresnel_on.trig", F_OK) != 0;
   Translator translator(words, pixel);
+  translator.suppressFresnel_ = s_suppressFresnel;
   const bool ran = translator.Run();
   Translation& out = translator.out;
   if (!ran || !out.problem.empty()) {
@@ -1595,6 +1713,7 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel) {
     return out;
   }
   translator.PackConstants();
+  out.fresnelSuppressed = translator.fresnelSuppressed_;
 
   // Keep full IEEE FP32 highp in pixel shaders: Unreal Engine 2.5 passes world-space
   // distances/fog reciprocals (<6.1e-5 or >65504) in pc[] and GPRs that flush to 0 or

@@ -152,7 +152,7 @@ class Gles3Backend {
   GLuint resolveFbo_ = 0;
   GLuint uboRing_ = 0;
   uint8_t* uboRingPtr_ = nullptr;
-  size_t uboRingSize_ = 32u * 1024u * 1024u;
+  size_t uboRingSize_ = 64u * 1024u * 1024u;
   size_t uboRingOffset_ = 0;
   size_t uboAlign_ = 256;
   GLsync uboHalfFence_[2] = {nullptr, nullptr};

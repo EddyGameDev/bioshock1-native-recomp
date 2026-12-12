@@ -588,6 +588,13 @@ Gles3Shaders::Handle Gles3Shaders::Intern(const uint32_t* words, uint32_t count,
       }
     }
   }
+  if (tr.fresnelSuppressed > 0) {
+    static std::atomic<uint32_t> s_fresnelLogs{0};
+    if (s_fresnelLogs.fetch_add(1, std::memory_order_relaxed) < 32u) {
+      GLESLOG("FRESNEL-OFF suppressed %u rim exp2 term(s) in %s %016llx", tr.fresnelSuppressed,
+              pixel ? "PS" : "VS", static_cast<unsigned long long>(hash));
+    }
+  }
   stage.vertexFetches = std::move(tr.vertexFetches);
   stage.textureFetches = std::move(tr.textureFetches);
   stage.constantMap = std::move(tr.constantMap);

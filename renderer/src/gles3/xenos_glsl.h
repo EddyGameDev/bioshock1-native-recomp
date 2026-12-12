@@ -31,6 +31,7 @@ struct Translation {
   bool usesKill = false;
   bool usesTexSize = false;
   bool usedInterpreter = false;  // true when EmitStructured failed and the 65536-step interpreter was emitted
+  uint32_t fresnelSuppressed = 0;  // exp2(pow(1-|dot|,k)) rim terms forced to 0 at translate time
 };
 
 /** Translates big-endian-swapped Xenos shader microcode words into GLSL ES 3.20. */

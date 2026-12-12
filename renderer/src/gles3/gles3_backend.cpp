@@ -1676,6 +1676,27 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     return (v + uboAlign_ - 1u) & ~(uboAlign_ - 1u);
   };
 
+  // Compare mapped constants in place first; only gather into the packed staging
+  // buffer when dirty (avoids double-touching unchanged constant bytes per draw).
+  auto packedEqual = [](const uint16_t* cmap, size_t n, const void* rawBase,
+                        const void* lastPacked) {
+    const auto* raw = static_cast<const uint8_t*>(rawBase);
+    const auto* last = static_cast<const uint8_t*>(lastPacked);
+    for (size_t i = 0; i < n; ++i) {
+      if (std::memcmp(raw + static_cast<size_t>(cmap[i]) * 16u, last + i * 16u, 16) != 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto gatherPacked = [](const uint16_t* cmap, size_t n, const void* rawBase, void* dst) {
+    const auto* raw = static_cast<const uint8_t*>(rawBase);
+    auto* out = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) {
+      std::memcpy(out + i * 16u, raw + static_cast<size_t>(cmap[i]) * 16u, 16);
+    }
+  };
+
   size_t vsBytes = lastVsFloatBytes_;
   const void* vsSrc = lastVsFloats_;
   bool vsDirty = false;
@@ -1683,16 +1704,18 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     if (vs->constantMap.empty()) {
       vsBytes = 256u * 16u;
       vsSrc = &regs[kRegVertexConstants];
+      vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
+                std::memcmp(lastVsFloats_, vsSrc, vsBytes) != 0;
     } else {
       const size_t n = std::min<size_t>(vs->constantMap.size(), 256u);
-      for (size_t i = 0; i < n; ++i) {
-        std::memcpy(&packedVsFloats_[i * 4], &regs[kRegVertexConstants + vs->constantMap[i] * 4u], 16);
-      }
       vsBytes = n * 16u;
-      vsSrc = packedVsFloats_;
+      vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
+                !packedEqual(vs->constantMap.data(), n, &regs[kRegVertexConstants], lastVsFloats_);
+      if (vsDirty) {
+        gatherPacked(vs->constantMap.data(), n, &regs[kRegVertexConstants], packedVsFloats_);
+        vsSrc = packedVsFloats_;
+      }
     }
-    vsDirty = !vsFloatsValid_ || lastVsFloatBytes_ != vsBytes ||
-              (vsBytes > 0 && std::memcmp(lastVsFloats_, vsSrc, vsBytes) != 0);
     lastVsConstH_ = vsH;
     lastVsConstGen_ = vsConstGen;
   }
@@ -1705,16 +1728,18 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
       if (ps->constantMap.empty()) {
         psBytes = 256u * 16u;
         psSrc = &regs[kRegPixelConstants];
+        psDirty = !psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
+                  std::memcmp(lastPsFloats_, psSrc, psBytes) != 0;
       } else {
         const size_t n = std::min<size_t>(ps->constantMap.size(), 256u);
-        for (size_t i = 0; i < n; ++i) {
-          std::memcpy(&packedPsFloats_[i * 4], &regs[kRegPixelConstants + ps->constantMap[i] * 4u], 16);
-        }
         psBytes = n * 16u;
-        psSrc = packedPsFloats_;
+        psDirty = !psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
+                  !packedEqual(ps->constantMap.data(), n, &regs[kRegPixelConstants], lastPsFloats_);
+        if (psDirty) {
+          gatherPacked(ps->constantMap.data(), n, &regs[kRegPixelConstants], packedPsFloats_);
+          psSrc = packedPsFloats_;
+        }
       }
-      psDirty = !psFloatsValid_ || lastPsFloatBytes_ != psBytes ||
-                (psBytes > 0 && std::memcmp(lastPsFloats_, psSrc, psBytes) != 0);
       lastPsConstH_ = psH;
       lastPsConstGen_ = psConstGen;
     }
