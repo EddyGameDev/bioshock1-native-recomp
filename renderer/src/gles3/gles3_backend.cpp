@@ -264,9 +264,11 @@ bool Gles3Backend::InitEgl() {
   const char* exts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
   hasDepthClamp_ = exts && std::strstr(exts, "GL_EXT_depth_clamp") != nullptr;
   {
-    // True-FP16 mediump (Mali Bifrost, 10-bit mantissa) silently destroys
-    // BioShock's tiny light-matrix constants; FP32-backed mediump (Adreno)
-    // does not. Detect once via the fragment mediump precision format.
+    // Both Mali and Adreno report a 10-bit mediump mantissa, but only Mali
+    // executes mediump as true FP16 (destroying BioShock's tiny light-matrix
+    // constants); Adreno executes it at FP32 rate. The query is logged as a
+    // diagnostic; HDR promotion below runs regardless (verified no-op cost
+    // on Adreno 710: identical visuals and PERF counters).
     GLint mpRange[2] = {0, 0};
     GLint mpMantissa = 24;
     glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_MEDIUM_FLOAT, mpRange, &mpMantissa);
@@ -885,10 +887,11 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
   const bool isAlphaBlended = (bc0 == 0x07060706u || bc0 == 0x01060106u || bc0 == 0x07010701u);
   const bool isDepthWriteOff = ((regs[kRegDepthControl] & 4u) == 0u);
   bool forceHighp = (psH != 0 && !ps->writesDepth && isAlphaBlended && isDepthWriteOff);
-  // HDR 3D scene lighting must run in FP32 on true-FP16-mediump hardware (Mali):
-  // BioShock's light-matrix constants include ~1e-5 terms that quantize/flush
-  // in FP16 (min normal 6.1e-05), collapsing light cones and darkening rooms.
-  // Adreno reports a 24-bit mediump mantissa (FP32-backed) and is unaffected.
+  // HDR 3D scene lighting must run in FP32: BioShock's light-matrix constants
+  // include ~1e-5 terms that quantize/flush in true-FP16 mediump (Mali, min
+  // normal 6.1e-05), collapsing light cones and darkening rooms. Adreno
+  // executes mediump at FP32 rate, so promotion is a no-op there (verified:
+  // identical visuals/PERF on SM-A366B).
   if (!forceHighp && psH != 0 && !ps->writesDepth && !rectangles && mediumpIsFp16_) {
     const uint32_t rawFmt0 = (regs[kRegColorInfo0] >> 16) & 0xFu;
     const uint32_t canonFmt0 = (rawFmt0 == 12u) ? 3u : (rawFmt0 == 10u) ? 2u

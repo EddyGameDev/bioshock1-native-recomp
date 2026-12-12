@@ -170,7 +170,7 @@ class Gles3Backend {
   GLenum lastShadingRate_ = 0x96A6;  // GL_SHADING_RATE_1X1_PIXELS_EXT
   bool hasDepthClamp_ = false;
   bool hasBufferStorage_ = false;
-  bool mediumpIsFp16_ = false;  // true-FP16 mediump (Mali); Adreno reports 24-bit mantissa
+  bool mediumpIsFp16_ = false;  // reported mediump mantissa < 24 (true on both Mali and Adreno)
   bool noErrorContext_ = false;
   void SetShadingRate(GLenum rate);
 

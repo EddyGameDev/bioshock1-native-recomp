@@ -35,6 +35,12 @@ holds the current snapshot; this file holds the history.
   matches the blanket-highp run (21.91 / 55.8). Floor light-spill restored.
   `verify-all.py` 12/12 PASS. Mali in-game cost: ~26 fps HUD at 540p (was ~29) —
   FP32 scene shaders; acceptable for the fix, revisit if profiling shows headroom needs.
+- **Correction (same day, A36 reconnected):** Adreno 710 *also* reports
+  `mantissa=10` — the precision query does not discriminate; Adreno simply
+  executes mediump at FP32 rate. The HDR promotion therefore runs on Adreno too
+  and is a verified no-op there: same-spot mean 15.9 vs 16.2 pre-fix, PERF
+  ~695 swaps/10s at 540p (prior range 622–706). Comments/gate wording corrected
+  post-release; behavior unchanged.
 - **Still open:** 2-frame spotlight flicker (both GPUs, shadow-resolve cadence);
   Adreno re-verification of the fix (promotion is mantissa-gated, expected inert there)
   pending A36 USB reconnect; Issue 2 load hangs (~50% of boots, both devices).
