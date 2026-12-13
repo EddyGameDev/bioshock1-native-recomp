@@ -302,6 +302,19 @@ Releases follow an **experimental** pre-1.0 scheme:
   ~13k copies/10 s to ~0 flushes, resolve time 2.86 s → ~1.9 s/10 s and
   the spot from ~28 FPS to ~31 FPS. Counts in `PERF(10s)` as
   `alias=elided/hit/flush/drop`.
+- **`v0.0.8.3.4-experimental` (Experimental Hotfix 4)** — Deferred swap in the
+  GLES3 presenter: the present draw is submitted immediately but
+  `eglSwapBuffers` is called at the *next* present, after the following
+  batch has been submitted, so swap backpressure overlaps queued GPU work
+  instead of stalling the worker (one frame of added latency; escape hatch
+  `bs1_immediateswap.trig`). Also requests a 120 Hz frame-rate preference on
+  the window. Measured in the Rapture Metro entrance (Mali-G78, 360p):
+  ~32 → ~42 FPS (swap wait 1.6 s → 0.4 s per 10 s window). On Adreno this
+  also explains the preset oddity where 540p beat 480p: at 480p presents
+  cadence-lock to ~59 Hz and `eglSwapBuffers` blocks ~5.5 ms/frame
+  (inside-present `presSplit=other/draw/swap` timers); 540p presentations
+  don't hit the lock. Use 540p on Adreno until a dedicated present thread
+  lands.
 
 See the [Releases page](../../releases) for notes.
 

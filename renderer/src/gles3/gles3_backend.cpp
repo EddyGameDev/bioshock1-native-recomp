@@ -1,6 +1,9 @@
 #include "gles3_backend.h"
 
 #include <android/log.h>
+#include <android/native_window.h>
+
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <chrono>
@@ -437,7 +440,16 @@ bool Gles3Backend::EnsureInitialized(rex::IPhysicalMemory* memory,
   return true;
 }
 
+void Gles3Backend::FlushPendingSwap() {
+  if (!swapPending_) return;
+  swapPending_ = false;
+  if (surface_ != EGL_NO_SURFACE && display_ != EGL_NO_DISPLAY) {
+    eglSwapBuffers(display_, surface_);
+  }
+}
+
 void Gles3Backend::DestroySurface() {
+  FlushPendingSwap();
   if (surface_ != EGL_NO_SURFACE) {
     if (display_ != EGL_NO_DISPLAY && pbuffer_ != EGL_NO_SURFACE && context_ != EGL_NO_CONTEXT) {
       eglMakeCurrent(display_, pbuffer_, pbuffer_, context_);
@@ -468,6 +480,24 @@ void Gles3Backend::UpdatePendingSurface() {
 
   DestroySurface();
   if (nextWin) {
+    // Keep SurfaceFlinger composing at panel rate: at presets presenting
+    // ~60Hz, SF drops to 60Hz composition and eglSwapBuffers back-pressures
+    // the worker (~5ms/frame, presSplit swap section) even at interval 0.
+    // AT_LEAST 120Hz holds the high-rate mode so buffers recycle at panel rate.
+    using PFN_setFrameRate = int32_t (*)(ANativeWindow*, float, int8_t);
+    static PFN_setFrameRate s_setFrameRate = [] {
+      void* p = dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
+      return p ? reinterpret_cast<PFN_setFrameRate>(p) : nullptr;
+    }();
+    static const bool s_frameRateLogged = [&] {
+      GLESLOG("ANativeWindow_setFrameRate resolved=%d", s_setFrameRate != nullptr ? 1 : 0);
+      return true;
+    }();
+    (void)s_frameRateLogged;
+    if (s_setFrameRate) {
+      const int32_t rc = s_setFrameRate(nextWin, 120.0f, 2 /*AT_LEAST*/);
+      GLESLOG("ANativeWindow_setFrameRate(120, AT_LEAST) rc=%d err=0x%x", rc, eglGetError());
+    }
     surface_ = eglCreateWindowSurface(display_, config_, nextWin, nullptr);
     if (surface_ == EGL_NO_SURFACE) {
       GLESERR("eglCreateWindowSurface failed (0x%x)", eglGetError());
@@ -3365,6 +3395,15 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
   glUseProgram(prog);
   glBindVertexArray(emptyVao_);
   const auto presT1 = std::chrono::steady_clock::now();
+  {
+    // Deferred swap: release last frame's buffer now that this frame's draws
+    // are submitted - any swap backpressure overlaps queued GPU work.
+    const auto swapT0 = std::chrono::steady_clock::now();
+    FlushPendingSwap();
+    presSwapMs_ += std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - swapT0)
+                       .count();
+  }
   if (gpuProfActive_) {
     using clk = std::chrono::steady_clock;
     auto nowMs = []() {
@@ -3383,11 +3422,19 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
   } else {
     glDrawArrays(GL_TRIANGLES, 0, 3);
     const auto presT2 = std::chrono::steady_clock::now();
-    eglSwapBuffers(display_, surface_);
-    const auto presT3 = std::chrono::steady_clock::now();
+    // Defer the swap to the next present (bs1_immediateswap.trig = old behavior).
+    if (access("/sdcard/Android/data/com.bioshock1.recomp/files/bs1_immediateswap.trig",
+               F_OK) == 0) {
+      const auto swapT0 = std::chrono::steady_clock::now();
+      eglSwapBuffers(display_, surface_);
+      presSwapMs_ += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - swapT0)
+                         .count();
+    } else {
+      swapPending_ = true;
+    }
     presOtherMs_ += std::chrono::duration<double, std::milli>(presT1 - presT0).count();
     presDrawMs_ += std::chrono::duration<double, std::milli>(presT2 - presT1).count();
-    presSwapMs_ += std::chrono::duration<double, std::milli>(presT3 - presT2).count();
   }
   if (gpuTimerOk_ && gpuActiveIdx_ >= 0) {
     s_glEndQueryEXT(kGlTimeElapsedExt);

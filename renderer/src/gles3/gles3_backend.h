@@ -147,6 +147,11 @@ class Gles3Backend {
 
   bool InitEgl();
   void DestroySurface();
+  // Deferred swap: previous present's draw is submitted but eglSwapBuffers is
+  // called at the next present, after the following batch has been submitted,
+  // so swap backpressure overlaps GPU work instead of stalling the worker.
+  void FlushPendingSwap();
+  bool swapPending_ = false;
   void UnbindTexturesMatching(GLuint tex);
   // Drops TexSlotCache entries whose cached GL texture is tex (alias flush/elide sites).
   void InvalidateTexSlotsForTex(GLuint tex);
