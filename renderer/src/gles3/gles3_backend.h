@@ -61,6 +61,10 @@ class Gles3Backend {
     uint32_t rejectClamp = 0;
     uint32_t rejectBounds = 0;
     uint64_t pixels = 0;
+    uint32_t aliasElided = 0;
+    uint32_t aliasHit = 0;
+    uint32_t aliasFlush = 0;
+    uint32_t aliasDrop = 0;
   };
   struct DrawBreakdown {
     double setupMs = 0.0;
@@ -136,6 +140,8 @@ class Gles3Backend {
   bool InitEgl();
   void DestroySurface();
   void UnbindTexturesMatching(GLuint tex);
+  // Drops TexSlotCache entries whose cached GL texture is tex (alias flush/elide sites).
+  void InvalidateTexSlotsForTex(GLuint tex);
   void ApplyBlendState(const uint32_t blendControl[4], uint32_t colorMask,
                        const float blendFactor[4], bool forceAll);
   void ApplyDepthStencilState(uint32_t depthControl, uint32_t stencilRefMask,
@@ -217,6 +223,8 @@ class Gles3Backend {
     uint32_t writeSeq = 0;
     uint32_t resolveGen = 0;
     bool valid = false;
+    bool fromAlias = false;
+    const Gles3Resources::Resolved* aliasRes = nullptr;
   };
   TexSlotCache texSlotCache_[32] = {};
   uint32_t resolveGen_ = 1;

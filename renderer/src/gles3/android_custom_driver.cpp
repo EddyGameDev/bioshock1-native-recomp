@@ -526,7 +526,7 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
       const double fenceWaitMs = backend_.TakeFenceWaitMs() + stall.fenceWaitMs;
       GLESLOG(
           "PERF(10s): swaps=%llu batches=%u exec=%.1fms(maxBatch=%.1f) (draw=%.1f/%u[s=%.0f t=%.0f v=%.0f u=%.0f c=%.0f(p=%.0f e=%.0f f=%.0f d=%.0f|st=%u fb=%u ar=%u)] res=%.1f/%u pres=%.1f wait=%.1f/%u lastWait=0x%X:%X/%X) "
-          "resolves=(color=%u depth=%u direct=%u skip=%u rej[s=%u c=%u b=%u] px=%llu) shaders=%u/%u tboUp=%u/%u "
+          "resolves=(color=%u depth=%u direct=%u skip=%u rej[s=%u c=%u b=%u] px=%llu alias=%u/%u/%u/%u) shaders=%u/%u tboUp=%u/%u "
           "frame=[%u %u %u %u %u %u %u max=%.1f] fence=%u/%.1fms texUp=%u/%.1fms(max=%.1f) trans=%u/%.1fms(max=%.1f) gpu=%u/%.2fms(max=%.1f)",
           static_cast<unsigned long long>(curFrame - lastFrameIdx), accBatches, accExecMs,
           accMaxBatchMs, g_profDrawMs, g_profDraws, db.setupMs, db.texMs, db.vbMs, db.uboMs,
@@ -534,7 +534,9 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
           db.fallbackDraws, db.arrayDraws, g_profResolveMs, g_profResolves, g_profPresentMs,
           g_profWaitMs, g_profWaits, g_lastWaitAddr, g_lastWaitVal, g_lastWaitRef, rs.color,
           rs.depth, rs.directCopy, rs.skipped, rs.rejectScale, rs.rejectClamp, rs.rejectBounds,
-          static_cast<unsigned long long>(rs.pixels), backend_.Shaders().CompiledProgramCount(),
+          static_cast<unsigned long long>(rs.pixels), rs.aliasElided, rs.aliasHit, rs.aliasFlush,
+          rs.aliasDrop,
+          backend_.Shaders().CompiledProgramCount(),
           backend_.Shaders().BinaryCacheHits(), backend_.Resources().TakeTboUploads(),
           backend_.Resources().TakeTboNews(), fs.buckets[0], fs.buckets[1], fs.buckets[2],
           fs.buckets[3], fs.buckets[4], fs.buckets[5], fs.buckets[6], fs.maxMs, fenceWaits,

@@ -1232,6 +1232,7 @@ bool Gles3Resources::BeginFrame(uint64_t frame) {
     for (auto it = resolved_.begin(); it != resolved_.end();) {
       if (frame_ > it->second.lastFrame + 300u && &it->second != lastFrontbuffer_) {
         evictedResolved = true;
+        ClearResolvedAlias(&it->second);
         if (it->second.tex) glDeleteTextures(1, &it->second.tex);
         it = resolved_.erase(it);
       } else {
@@ -1287,6 +1288,7 @@ bool Gles3Resources::EnsureRows(uint32_t surfaceInfo, uint32_t rows) {
   for (auto ct = colorTargets_.begin(); ct != colorTargets_.end();) {
     if (ct->second.pitch == pitch && ((ct->second.msaa != 0 ? 1u : 0u) == cls) &&
         ct->second.rows < aligned) {
+      if (ct->second.tex) FlushAliasesForTarget(ct->second.tex);
       if (ct->second.tex) glDeleteTextures(1, &ct->second.tex);
       ct = colorTargets_.erase(ct);
       invalidated = true;
@@ -1297,6 +1299,7 @@ bool Gles3Resources::EnsureRows(uint32_t surfaceInfo, uint32_t rows) {
   for (auto dt = depthTargets_.begin(); dt != depthTargets_.end();) {
     if (dt->second.pitch == pitch && ((dt->second.msaa != 0 ? 1u : 0u) == cls) &&
         dt->second.rows < aligned) {
+      if (dt->second.tex) FlushAliasesForTarget(dt->second.tex);
       if (dt->second.tex) glDeleteTextures(1, &dt->second.tex);
       dt = depthTargets_.erase(dt);
       invalidated = true;
@@ -1517,12 +1520,90 @@ uint32_t Gles3Resources::ClearAliasedColorTargetsAt(uint32_t edramBase, uint32_t
     if (!ct.tex || ct.tex == excludeTex) continue;
     if (ct.edramBase != base || ct.msaa != 0u || ct.pitch != expectedPitch) continue;
     if (onlyRgba8 && ct.internalFormat != GL_RGBA8) continue;
+    FlushAliasesForTarget(ct.tex);  // snapshot deferred copies before clearing the source
     ClearColorTextureZero(ct.tex);
     ++ct.drawGen;
     if (clearedOut && count < maxOut) clearedOut[count] = ct.tex;
     ++count;
   }
   return count;
+}
+
+namespace {
+void RemoveAliasFromIndex(
+    std::unordered_map<GLuint, std::vector<Gles3Resources::Resolved*>>& index, GLuint srcTex,
+    Gles3Resources::Resolved* dst) {
+  auto it = index.find(srcTex);
+  if (it == index.end()) return;
+  auto& v = it->second;
+  v.erase(std::remove(v.begin(), v.end(), dst), v.end());
+  if (v.empty()) index.erase(it);
+}
+}  // namespace
+
+void Gles3Resources::BeginResolvedAlias(Resolved* dst, GLuint srcTex, uint64_t srcDrawGen,
+                                        int32_t srcX0, int32_t srcY0, int32_t dstX, int32_t dstY,
+                                        uint32_t w, uint32_t h) {
+  if (!dst || !srcTex || w == 0 || h == 0) return;
+  ClearResolvedAlias(dst);  // previous snapshot is superseded by this resolve
+  dst->aliasSrcTex = srcTex;
+  dst->aliasSrcDrawGen = srcDrawGen;
+  dst->aliasSrcX0 = srcX0;
+  dst->aliasSrcY0 = srcY0;
+  dst->aliasDstX = dstX;
+  dst->aliasDstY = dstY;
+  dst->aliasW = w;
+  dst->aliasH = h;
+  aliasBySrc_[srcTex].push_back(dst);
+}
+
+bool Gles3Resources::FlushResolvedAlias(Resolved* dst) {
+  if (!dst || dst->aliasSrcTex == 0) return false;
+  const GLuint srcTex = dst->aliasSrcTex;
+  const int32_t sx = dst->aliasSrcX0, sy = dst->aliasSrcY0;
+  const int32_t dx = dst->aliasDstX, dy = dst->aliasDstY;
+  const uint32_t w = dst->aliasW, h = dst->aliasH;
+  ClearResolvedAlias(dst);
+  if (!dst->tex || w == 0 || h == 0) return false;
+  glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, sx, sy, 0, dst->tex, GL_TEXTURE_2D, 0, dx, dy, 0,
+                     static_cast<GLsizei>(w), static_cast<GLsizei>(h), 1);
+  return true;
+}
+
+void Gles3Resources::ClearResolvedAlias(Resolved* dst) {
+  if (!dst || dst->aliasSrcTex == 0) return;
+  RemoveAliasFromIndex(aliasBySrc_, dst->aliasSrcTex, dst);
+  dst->aliasSrcTex = 0;
+  dst->aliasSrcDrawGen = 0;
+  dst->aliasSrcX0 = dst->aliasSrcY0 = dst->aliasDstX = dst->aliasDstY = 0;
+  dst->aliasW = dst->aliasH = 0;
+  dst->aliasSampled = false;
+}
+
+uint32_t Gles3Resources::FlushAliasesForTarget(GLuint srcTex, uint32_t* droppedOut) {
+  auto it = aliasBySrc_.find(srcTex);
+  if (it == aliasBySrc_.end()) return 0;
+  const std::vector<Resolved*> dsts = it->second;  // copy: flushing mutates the index
+  uint32_t flushed = 0;
+  for (Resolved* d : dsts) {
+    if (d->aliasSampled || d->everSampled) {
+      ClearResolvedAlias(d);  // already consumed by the guest; copy would be dead work
+      if (droppedOut) ++*droppedOut;
+    } else if (FlushResolvedAlias(d)) {
+      ++flushed;
+    }
+  }
+  return flushed;
+}
+
+void Gles3Resources::ClearAliasForDstTex(GLuint dstTex) {
+  if (!dstTex) return;
+  for (auto& [addr, r] : resolved_) {
+    if (r.tex == dstTex) {
+      ClearResolvedAlias(&r);
+      return;
+    }
+  }
 }
 
 Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t width,
@@ -1551,6 +1632,7 @@ Gles3Resources::Resolved* Gles3Resources::ResolvedFor(uint32_t base, uint32_t wi
       allocW = std::max(r.width, width);
       allocH = std::max(r.height, height);
     }
+    ClearResolvedAlias(&r);  // dst tex is recreated below; drop any pending alias
     if (r.tex) glDeleteTextures(1, &r.tex);
     if (lastFrontbuffer_ == &r) lastFrontbuffer_ = nullptr;
   }
@@ -1813,6 +1895,7 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
       if (isCompressedFmt || dirtied) {
         const uint32_t rAddr = baseAddr & 0x1FFFF000u;
         if (lastFrontbuffer_ == r) lastFrontbuffer_ = nullptr;
+        ClearResolvedAlias(&resolved_[rAddr]);
         if (r->tex) glDeleteTextures(1, &resolved_[rAddr].tex);
         resolved_.erase(rAddr);
         RebuildResolvedDepthList();
@@ -1826,7 +1909,11 @@ GLuint Gles3Resources::TextureFor(const uint32_t words[6], uint32_t& widthOut, u
           watchMetaOut->byteSize = 4096u;
           watchMetaOut->watchArmed = (watch_ != nullptr);
         }
-        return r->tex;
+        if (r->aliasSrcTex != 0) {
+          r->aliasSampled = true;
+          r->everSampled = true;
+        }
+        return SampleTexFor(r);  // deferred-copy alias source while pending
       }
     }
   }

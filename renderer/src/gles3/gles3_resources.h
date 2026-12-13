@@ -73,6 +73,21 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
     int32_t lastSrcY0 = 0;
     uint32_t lastHostW = 0;
     uint32_t lastHostH = 0;
+    // Deferred-copy alias (resolve elision): this surface's content logically
+    // equals the rect of aliasSrcTex captured at resolve time. The copy is
+    // executed lazily by FlushResolvedAlias before aliasSrcTex is overwritten.
+    GLuint aliasSrcTex = 0;
+    uint64_t aliasSrcDrawGen = 0;
+    int32_t aliasSrcX0 = 0, aliasSrcY0 = 0, aliasDstX = 0, aliasDstY = 0;
+    uint32_t aliasW = 0, aliasH = 0;
+    // Set when the alias was sampled (TextureFor/present) since BeginResolvedAlias.
+    // Sampled aliases are dropped (not copied) when the source is overwritten:
+    // the guest consumes resolved surfaces before redrawing their source.
+    mutable bool aliasSampled = false;
+    // Sticky across alias generations: this surface has been sampled before.
+    // Flush-on-overwrite drops sampled-ever aliases too (guest sampling pattern
+    // per surface is stable; fast-cache samples may not set aliasSampled).
+    mutable bool everSampled = false;
   };
 
   struct GuestTexture {
@@ -157,6 +172,25 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
 
   Resolved* ResolvedFor(uint32_t base, uint32_t width, uint32_t height, GLenum internalFormat,
                         bool isDepth);
+
+  // Resolve elision: record a deferred copy from srcTex into dst instead of
+  // executing glCopyImageSubData now; FlushResolvedAlias materializes it.
+  // Returns false if a previous alias on dst could not be flushed.
+  void BeginResolvedAlias(Resolved* dst, GLuint srcTex, uint64_t srcDrawGen, int32_t srcX0,
+                          int32_t srcY0, int32_t dstX, int32_t dstY, uint32_t w, uint32_t h);
+  // Executes the deferred copy (if any) and clears the alias. Returns true if a copy ran.
+  bool FlushResolvedAlias(Resolved* dst);
+  // Drops the alias without copying (caller is about to overwrite dst anyway).
+  void ClearResolvedAlias(Resolved* dst);
+  // Flushes every alias whose source is srcTex (call before overwriting/deleting srcTex).
+  // Already-sampled aliases are dropped instead of copied (*droppedOut counts them).
+  uint32_t FlushAliasesForTarget(GLuint srcTex, uint32_t* droppedOut = nullptr);
+  // Drops aliases (no copy) for the Resolved whose tex == dstTex, if any.
+  void ClearAliasForDstTex(GLuint dstTex);
+  // GL texture to sample for a resolved surface right now (alias source if pending).
+  static inline GLuint SampleTexFor(const Resolved* r) {
+    return (r && r->aliasSrcTex != 0) ? r->aliasSrcTex : (r ? r->tex : 0);
+  }
   static inline uint64_t ResolvedBloomBits(uint32_t addr) {
     const uint32_t h = (addr >> 12) * 2654435761u;
     return (1ULL << (h & 63u)) | (1ULL << ((h >> 6) & 63u));
@@ -336,6 +370,8 @@ class Gles3Resources final : public rex::IPhysicalWriteListener {
   std::unordered_map<uint64_t, ColorTarget> colorTargets_;
   std::unordered_map<uint64_t, DepthTarget> depthTargets_;
   std::unordered_map<uint32_t, Resolved> resolved_;
+  // Resolve-elision index: source GL texture -> resolved surfaces aliasing it.
+  std::unordered_map<GLuint, std::vector<Resolved*>> aliasBySrc_;
   uint64_t resolvedBloomMask_ = 0;
   uint32_t resolvedDepthAddrs_[16] = {};
   uint32_t resolvedDepthCount_ = 0;

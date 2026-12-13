@@ -292,6 +292,16 @@ Releases follow an **experimental** pre-1.0 scheme:
   Verified on SM-A366B (Adreno 710, Android 16) with the trig file present:
   boots through the copyright screens to the title, Continue loads the save,
   no crash.
+- **`v0.0.8.3.3-experimental` (Experimental Hotfix 3)** — Resolve elision in
+  the GLES3 renderer: full-surface EDRAM resolves no longer copy immediately;
+  the resolved texture aliases the source texture and the
+  `glCopyImageSubData` is deferred — materialized only if the source is
+  redrawn before the guest consumes it, dropped entirely once consumed
+  (the guest resolves, samples, then redraws the source next frame). In the
+  Fort Frolic statue hall on SM-G998B (Mali-G78) at 360p this takes
+  ~13k copies/10 s to ~0 flushes, resolve time 2.86 s → ~1.9 s/10 s and
+  the spot from ~28 FPS to ~31 FPS. Counts in `PERF(10s)` as
+  `alias=elided/hit/flush/drop`.
 
 See the [Releases page](../../releases) for notes.
 

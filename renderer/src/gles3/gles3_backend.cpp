@@ -619,6 +619,9 @@ void Gles3Backend::FlushPendingResolve() {
   if (!pendingResolve_.valid) return;
   const PendingResolve pr = pendingResolve_;
   pendingResolve_.valid = false;
+  resources_.ClearAliasForDstTex(pr.dstTex);  // the copy below overwrites dst outright
+  InvalidateTexSlotsForTex(pr.dstTex);
+  InvalidateTexSlotsForTex(pr.srcTex);
   ++resolveStats_.directCopy;
   if (gpuProfActive_) {
     using clk = std::chrono::steady_clock;
@@ -671,6 +674,17 @@ void Gles3Backend::UnbindTexturesMatching(GLuint tex) {
       glBindSampler(u, 0);
       boundTex_[u] = 0;
       boundSampler_[u] = 0;
+    }
+  }
+}
+
+void Gles3Backend::InvalidateTexSlotsForTex(GLuint tex) {
+  if (!tex) return;
+  for (auto& sc : texSlotCache_) {
+    if (sc.valid && sc.tex == tex) {
+      sc.valid = false;
+      sc.fromAlias = false;
+      sc.aliasRes = nullptr;
     }
   }
 }
@@ -1020,6 +1034,22 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
     }
   }
   if (colorCount == 0 && depthTex == 0) return false;
+  // Resolve elision: materialize deferred copies whose source this draw is
+  // about to overwrite (snapshot must be taken before the drawGen bump below).
+  if (!depthOnly) {
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (boundColors[i] && colorTex[i]) {
+        resolveStats_.aliasFlush +=
+            resources_.FlushAliasesForTarget(colorTex[i], &resolveStats_.aliasDrop);
+        InvalidateTexSlotsForTex(colorTex[i]);
+      }
+    }
+  }
+  if (boundDepth && ((depthControl & 4u) != 0 || (depthControl & 1u) != 0) && depthTex) {
+    resolveStats_.aliasFlush +=
+        resources_.FlushAliasesForTarget(depthTex, &resolveStats_.aliasDrop);
+    InvalidateTexSlotsForTex(depthTex);
+  }
   if (!depthOnly) {
     for (uint32_t i = 0; i < 4; ++i) {
       if (boundColors[i]) ++boundColors[i]->drawGen;
@@ -1415,6 +1445,11 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
           if (target == GL_TEXTURE_CUBE_MAP && !sc.isCube) tex = resources_.WhiteTextureCube();
           if (target == GL_TEXTURE_2D && sc.isCube) tex = resources_.WhiteTexture2D();
           if (tex == sc.tex) {
+            if (sc.fromAlias && sc.aliasRes) {
+              sc.aliasRes->aliasSampled = true;
+              sc.aliasRes->everSampled = true;
+              ++resolveStats_.aliasHit;
+            }
             if (boundTex_[fetch.binding] != tex || boundTexTarget_[fetch.binding] != target) {
               glActiveTexture(GL_TEXTURE0 + fetch.binding);
               glBindTexture(target, tex);
@@ -1443,6 +1478,9 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
           resources_.TextureFor(words, tw, th, isCube, rSurf, &hwSrgb, &hwSwizPtr, curWriteSeq,
                                 &watchMeta);
       GLuint tex = rawTex;
+      if (rawTex && rSurf && rSurf->aliasSrcTex != 0 && rawTex == rSurf->aliasSrcTex) {
+        ++resolveStats_.aliasHit;
+      }
       // Never sample an attached FBO texture!
       for (uint32_t c = 0; c < 4; ++c) {
         if (tex && tex == colorTex[c]) tex = isCube ? resources_.WhiteTextureCube() : resources_.WhiteTexture2D();
@@ -1606,6 +1644,8 @@ bool Gles3Backend::ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_
         TexSlotCache& sc = texSlotCache_[fetch.slot];
         std::memcpy(sc.words, words, 24u);
         sc.tex = rawTex;
+        sc.fromAlias = (rSurf && rSurf->aliasSrcTex != 0 && rawTex == rSurf->aliasSrcTex);
+        sc.aliasRes = sc.fromAlias ? rSurf : nullptr;
         sc.smp = smp;
         sc.isCube = isCube;
         sc.watchArmed = watchMeta.watchArmed;
@@ -2819,7 +2859,32 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             refractChainDraws_ = 0u;
           }
           ++resolveStats_.directCopy;
-          if (gpuProfActive_) {
+          // Resolve elision: defer the copy while dst content equal to the src
+          // snapshot is sampled (lighting passes); the copy materializes lazily
+          // before src is overwritten. Full-surface direct copies only.
+          const GLenum srcFmtElide =
+              fromDepth ? GL_DEPTH24_STENCIL8 : (srcCt ? srcCt->internalFormat : GL_RGBA8);
+          const bool elideCopy = !gpuProfActive_ && !resolveDumpActive_ && !colorClear &&
+                                 !depthClear && srcX0 == 0 && srcY0 == 0 && dstX == 0 && dstY == 0 &&
+                                 copyW == dst->width && copyH == dst->height && copyW == srcW &&
+                                 copyH == srcH && srcFmtElide == dst->internalFormat &&
+                                 dst->hwSwizzle == 0x688u &&
+                                 access("/sdcard/Android/data/com.bioshock1.recomp/files/"
+                                        "bs1_readback.trig",
+                                        F_OK) != 0;
+          if (elideCopy) {
+            if (dst->aliasSrcTex == srcTex && dst->aliasSrcDrawGen == srcDrawGen &&
+                dst->aliasW == copyW && dst->aliasH == copyH) {
+              ++resolveStats_.skipped;  // identical snapshot already pending
+            } else {
+              resources_.BeginResolvedAlias(dst, srcTex, srcDrawGen, srcX0, srcY0, dstX, dstY,
+                                            copyW, copyH);
+              ++resolveStats_.aliasElided;
+              InvalidateTexSlotsForTex(dst->tex);
+              InvalidateTexSlotsForTex(srcTex);
+            }
+            didAny = true;
+          } else if (gpuProfActive_) {
             using clk = std::chrono::steady_clock;
             auto nowMs = []() {
               return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
@@ -2858,6 +2923,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
             gpuProfPassLastVs_ = 0;
             gpuProfPassMaxPsLen_ = 0;
           } else {
+            resources_.FlushResolvedAlias(dst);  // materialize prior snapshot before overwrite
             glCopyImageSubData(srcTex, GL_TEXTURE_2D, 0, srcX0, srcY0, 0,
                                dst->tex, GL_TEXTURE_2D, 0, dstX, dstY, 0,
                                static_cast<GLsizei>(copyW), static_cast<GLsizei>(copyH), 1);
@@ -2867,6 +2933,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
           }
         } else {
           FlushPendingResolve();
+          resources_.FlushResolvedAlias(dst);  // shader copy overwrites dst; snapshot first
           lastResolveDestBase_ = 0u;
           lastColorResolveSrcTex_ = 0u;
           sameDestResolveStreak_ = 0u;
@@ -3263,8 +3330,13 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
 
   UploadUboPresent(pp);
 
+  const GLuint presTex = Gles3Resources::SampleTexFor(fb);  // alias source while copy deferred
+  if (presTex != fb->tex) {
+    fb->aliasSampled = true;
+    fb->everSampled = true;
+  }
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, fb->tex);
+  glBindTexture(GL_TEXTURE_2D, presTex);
   if (fb->hwSwizzle != 0x688u) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
@@ -3273,7 +3345,7 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
     fb->hwSwizzle = 0x688u;
   }
   glBindSampler(0, resources_.LinearClampSampler());
-  boundTex_[0] = fb->tex;
+  boundTex_[0] = presTex;
   boundTexTarget_[0] = GL_TEXTURE_2D;
   boundSampler_[0] = resources_.LinearClampSampler();
 
