@@ -1,0 +1,496 @@
+--- a/src/kernel/apu.cpp
++++ b/src/kernel/apu.cpp
+@@ -99,7 +99,7 @@
+ void APU::WorkerMain() {
+   worker_tid_ = std::this_thread::get_id();
+   auto lastDiag = std::chrono::steady_clock::now();
+-  u64 diagCbCalls = 0, diagRefunds = 0, diagTimeouts = 0, diagSubmits = 0;
++  u64 diagCbCalls = 0, diagRefunds = 0, diagTimeouts = 0, diagSubmits = 0, diagNudges = 0;
+   while (worker_running_) {
+     auto result = platform::WaitAny(wait_handles_.data(), wait_handles_.size(), true,
+                                     std::chrono::milliseconds(500));
+@@ -188,6 +188,15 @@
+           }
+         }
+       }
++      // Reap a client that UnregisterClient deferred (callback was stuck >250ms).
++      {
++        std::lock_guard lock(mutex_);
++        if (clients_[index].in_use && clients_[index].closing && clients_[index].callback == 0 &&
++            !in_callback_[index].load(std::memory_order_acquire)) {
++          BS1_APULOG("APU-WORKER: reaped deferred client idx=%u", index);
++          ReapClientLocked(index);
++        }
++      }
+       pumped = true;
+     }
+ 
+@@ -197,6 +206,29 @@
+ 
+     if (!pumped) {
+       ++diagTimeouts;
++      // No semaphore signal for ~1s (500ms WaitAny + this sleep): if a client is
++      // registered but nothing is playing (dead AAudio device with an empty guest
++      // queue releases no credits via mix_period), nudge one credit so the guest
++      // callback can run and the refund path can re-pace audio. Also reap any
++      // deferred-close clients whose callbacks have drained.
++      if (!paused_) {
++        std::lock_guard lock(mutex_);
++        for (u32 i = 0; i < kMaxClients; ++i) {
++          Client& c = clients_[i];
++          if (!c.in_use) {
++            continue;
++          }
++          if (c.closing && c.callback == 0 &&
++              !in_callback_[i].load(std::memory_order_acquire)) {
++            BS1_APULOG("APU-WORKER: reaped deferred client idx=%u (timeout scan)", i);
++            ReapClientLocked(i);
++          } else if (!c.closing && c.callback != 0 &&
++                     !in_callback_[i].load(std::memory_order_acquire)) {
++            semaphores_[i]->Release(1, nullptr);
++            ++diagNudges;
++          }
++        }
++      }
+       REX_PROFILE_SCOPE_TEXT("apu", "Sleep");
+       platform::SleepFor(std::chrono::milliseconds(500));
+     }
+@@ -211,12 +243,13 @@
+           if (clients_[i].in_use) activeMask |= (1u << i);
+         }
+       }
+-      BS1_APULOG("APU-WORKER(2s): cb=%llu sub=%llu ref=%llu to=%llu active=0x%x",
++      BS1_APULOG("APU-WORKER(2s): cb=%llu sub=%llu ref=%llu to=%llu nudge=%llu active=0x%x",
+                  static_cast<unsigned long long>(diagCbCalls),
+                  static_cast<unsigned long long>(diagSubmits),
+                  static_cast<unsigned long long>(diagRefunds),
+-                 static_cast<unsigned long long>(diagTimeouts), activeMask);
+-      diagCbCalls = diagRefunds = diagTimeouts = diagSubmits = 0;
++                 static_cast<unsigned long long>(diagTimeouts),
++                 static_cast<unsigned long long>(diagNudges), activeMask);
++      diagCbCalls = diagRefunds = diagTimeouts = diagSubmits = diagNudges = 0;
+     }
+   }
+   worker_running_ = false;
+@@ -254,12 +287,16 @@
+ void APU::Shutdown() {
+   StopWorker();
+   std::lock_guard lock(mutex_);
+-  for (Client& client : clients_) {
++  for (u32 i = 0; i < kMaxClients; ++i) {
++    Client& client = clients_[i];
+     if (!client.in_use) {
+       continue;
+     }
+     audio_->CloseStream(client.stream);
+-    if (client.wrapped_callback_arg) {
++    // Never free the wrapped arg out from under an in-flight guest callback
++    // (StopWorker may have timed out). Leaking it at shutdown is safer.
++    if (client.wrapped_callback_arg &&
++        !in_callback_[i].load(std::memory_order_acquire)) {
+       StateOf(runtime_).GetAddressSpace()->SystemHeapFree(client.wrapped_callback_arg);
+     }
+     client = {};
+@@ -293,6 +330,7 @@
+            true,
+            false,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(80),
++           false,
+            false};
+   // Seed 1 initial credit so RegisterClient fires a single callback after ready_at and then
+   // paces strictly at AAudio's 5.33ms cadence instead of bursting back-to-back interrupts.
+@@ -303,35 +341,65 @@
+   return index;
+ }
+ 
++void APU::ReapClientLocked(u32 index) {
++  Client& client = clients_[index];
++  if (!client.in_use) {
++    return;
++  }
++  if (client.wrapped_callback_arg) {
++    StateOf(runtime_).GetAddressSpace()->SystemHeapFree(client.wrapped_callback_arg);
++  }
++  client = {};
++  platform::Semaphore* semaphore = semaphores_[index].get();
++  while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
++         platform::WaitResult::kSuccess) {
++  }
++}
++
+ void APU::UnregisterClient(u32 index) {
+   REX_PROFILE_SCOPE("apu");
++  bool in_flight = false;
+   {
+     std::lock_guard lock(mutex_);
+-    if (index >= kMaxClients || !clients_[index].in_use) {
++    if (index >= kMaxClients || !clients_[index].in_use || clients_[index].closing) {
+       return;
+     }
+     BS1_APULOG("APU UnregisterClient idx=%u cb=0x%08x in_cb=%d", index, clients_[index].callback,
+                in_callback_[index].load(std::memory_order_acquire) ? 1 : 0);
+     // Prevent WorkerMain from starting any new callback on this slot, and stop stream credits.
+     clients_[index].callback = 0;
++    clients_[index].closing = true;
+     audio_->CloseStream(clients_[index].stream);
++    in_flight = in_callback_[index].load(std::memory_order_acquire);
++    if (!in_flight) {
++      ReapClientLocked(index);
++      return;
++    }
+   }
+-  // Wait for any in-flight guest render callback on WorkerMain to finish BEFORE freeing
+-  // wrapped_callback_arg or letting the guest destroy its XAudio2 client state!
++  // Wait (bounded) for any in-flight guest render callback on WorkerMain to finish BEFORE
++  // freeing wrapped_callback_arg or letting the guest destroy its XAudio2 client state.
++  // The wait must be bounded: if the guest callback is itself blocked on a guest lock held
++  // by this unregistering thread (cutscene-skip teardown), an unbounded wait deadlocks the
++  // guest thread forever. On timeout, defer the reap to WorkerMain, which frees the slot as
++  // soon as the callback returns (see WorkerMain post-callback reap).
+   const bool on_worker = (std::this_thread::get_id() == worker_tid_);
+-  if (!on_worker && in_callback_[index].load(std::memory_order_acquire)) {
+-    std::unique_lock cb_lock(cb_done_mutex_);
+-    cb_done_cv_.wait(cb_lock, [&] { return !in_callback_[index].load(std::memory_order_acquire); });
+-  }
+-  std::lock_guard lock(mutex_);
+-  if (index >= kMaxClients || !clients_[index].in_use) {
++  if (on_worker) {
++    // Called from within the guest callback itself; WorkerMain reaps after Execute returns.
+     return;
+   }
+-  StateOf(runtime_).GetAddressSpace()->SystemHeapFree(clients_[index].wrapped_callback_arg);
+-  clients_[index] = {};
+-  platform::Semaphore* semaphore = semaphores_[index].get();
+-  while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
+-         platform::WaitResult::kSuccess) {}
++  {
++    std::unique_lock cb_lock(cb_done_mutex_);
++    if (cb_done_cv_.wait_for(cb_lock, std::chrono::milliseconds(250),
++                             [&] { return !in_callback_[index].load(std::memory_order_acquire); })) {
++      std::lock_guard lock(mutex_);
++      ReapClientLocked(index);
++      return;
++    }
++  }
++  REXAPU_WARN(
++      "UnregisterClient idx={} timed out waiting for in-flight callback; deferring reap to worker",
++      index);
++  BS1_APULOG("APU UnregisterClient idx=%u DEFERRED reap (callback stuck >250ms)", index);
+ }
+ 
+ void APU::SubmitFrame(u32 index, u32 samples_ptr) {
+--- a/src/kernel/apu.h
++++ b/src/kernel/apu.h
+@@ -1,154 +1,158 @@
+-/**
+- * @file        kernel/apu.h
+- *
+- * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
+- *              All rights reserved.
+- *
+- * @license     BSD 3-Clause License
+- *              See LICENSE file in the project root for full license text.
+- */
+-
+-#pragma once
+-
+-#include <array>
+-#include <atomic>
+-#include <chrono>
+-#include <condition_variable>
+-#include <memory>
+-#include <mutex>
+-#include <thread>
+-
+-#include <rex/platform.h>
+-#include <rex/apu/audio_system.h>
+-#include <rex/platform/lock_order.h>
+-#include <rex/platform/thread.h>
+-#include <rex/platform/sync.h>
+-#include <rex/result.h>
+-#include <rex/kernel/types/status.h>
+-#include <rex/types.h>
+-#include <rex/utility.h>
+-
+-namespace rex {
+-namespace kernel {
+-class TitleRuntime;
+-}  // namespace kernel
+-}  // namespace rex
+-
+-namespace rex::kernel {
+-
+-class XMADecoder;
+-
+-/** Owns 8 render client slots, the "Audio Worker" thread and the XMA decoder. */
+-class APU : public NonCopyable {
+- public:
+-  static constexpr u32 kMaxClients = 8;
+-
+-  /**
+-   * Creates the APU.
+-   *
+-   * @param runtime The runtime the worker belongs to.
+-   * @param audio The audio system the clients play through, null when the program has none and
+-   *        every client is refused.
+-   */
+-  APU(TitleRuntime& runtime, rex::apu::IAudioSystem* audio);
+-
+-  ~APU();
+-
+-  /**
+-   * Starts the XMA decoder and the audio worker.
+-   *
+-   * @return Ok, or a Runtime error with the decoder status as its code.
+-   */
+-  [[nodiscard]] Result<void> Setup();
+-
+-  /** Stops the worker and the decoder and waits for the worker to end. */
+-  void StopWorker();
+-
+-  /** Stops the worker and the decoder and closes every client stream. */
+-  void Shutdown();
+-
+-  /**
+-   * Registers a render client and opens its stream.
+-   *
+-   * @param callback Guest function the worker calls once per credit.
+-   * @param callback_arg Title argument passed to the callback.
+-   * @return The slot index, or a Runtime error with code X_STATUS_NO_MEMORY when 8 clients are
+-   *         registered or X_STATUS_UNSUCCESSFUL when the audio system refuses the stream.
+-   */
+-  [[nodiscard]] Result<u32> RegisterClient(u32 callback, u32 callback_arg);
+-
+-  /**
+-   * Closes a client stream and drains its credits.
+-   *
+-   * @param index A slot index from RegisterClient.
+-   */
+-  void UnregisterClient(u32 index);
+-
+-  /**
+-   * Submits a title frame of a client.
+-   *
+-   * @param index A slot index from RegisterClient.
+-   * @param samples_ptr Guest address of the frame.
+-   */
+-  void SubmitFrame(u32 index, u32 samples_ptr);
+-
+-  /** Parks or resumes the worker and the XMA decoder. A repeated value returns at once. */
+-  void SetPaused(bool paused);
+-
+-  bool IsPaused() const { return paused_.load(); }
+-
+-  XMADecoder& GetXMADecoder() { return *xma_decoder_; }
+-
+-  /**
+-   * Returns the channel count of the audio device. The count is 6 or 2, and 2 with no audio system.
+-   */
+-  u32 GetOutputChannels() const;
+-
+-  /** Returns the credits a slot holds. Used by tests. The credits are the semaphore count. */
+-  u32 CountCredits(u32 index);
+-
+-  /**
+-   * Takes a credit without waiting. Used by tests.
+-   *
+-   * @return True when a credit was taken.
+-   */
+-  bool TakeCredit(u32 index);
+-
+- private:
+-  struct Client {
+-    rex::apu::AudioStreamID stream{};
+-    u32 callback = 0;
+-    u32 callback_arg = 0;
+-    u32 wrapped_callback_arg = 0;
+-    u64 frames_submitted = 0;
+-    bool in_use = false;
+-    bool refused_logged = false;
+-    std::chrono::steady_clock::time_point ready_at{};
+-    bool first_cb_logged = false;
+-  };
+-
+-  void WorkerMain();
+-
+-  TitleRuntime& runtime_;
+-  rex::apu::IAudioSystem* audio_;
+-  u32 queued_frames_;
+-  std::unique_ptr<XMADecoder> xma_decoder_;
+-  std::atomic<bool> worker_running_{false};
+-  X_HANDLE worker_thread_ = 0;
+-  platform::RankedMutex mutex_{rex::platform::lock_rank::kObjectState};
+-  std::array<Client, kMaxClients> clients_{};
+-  std::array<std::atomic<bool>, kMaxClients> in_callback_{};
+-  std::mutex cb_done_mutex_;
+-  std::condition_variable cb_done_cv_;
+-  std::thread::id worker_tid_{};
+-  std::array<std::unique_ptr<platform::Semaphore>, kMaxClients> semaphores_;
+-  std::unique_ptr<platform::Event> shutdown_event_;
+-  std::array<platform::WaitHandle*, kMaxClients + 1> wait_handles_{};
+-  std::mutex pause_mutex_;
+-  std::atomic<bool> paused_{false};
+-  bool parked_ = false;
+-  platform::Fence pause_fence_;
+-  std::unique_ptr<platform::Event> resume_event_;
+-};
+-
+-}  // namespace rex::kernel
++/**
++ * @file        kernel/apu.h
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++#include <thread>
++
++#include <rex/platform.h>
++#include <rex/apu/audio_system.h>
++#include <rex/platform/lock_order.h>
++#include <rex/platform/thread.h>
++#include <rex/platform/sync.h>
++#include <rex/result.h>
++#include <rex/kernel/types/status.h>
++#include <rex/types.h>
++#include <rex/utility.h>
++
++namespace rex {
++namespace kernel {
++class TitleRuntime;
++}  // namespace kernel
++}  // namespace rex
++
++namespace rex::kernel {
++
++class XMADecoder;
++
++/** Owns 8 render client slots, the "Audio Worker" thread and the XMA decoder. */
++class APU : public NonCopyable {
++ public:
++  static constexpr u32 kMaxClients = 8;
++
++  /**
++   * Creates the APU.
++   *
++   * @param runtime The runtime the worker belongs to.
++   * @param audio The audio system the clients play through, null when the program has none and
++   *        every client is refused.
++   */
++  APU(TitleRuntime& runtime, rex::apu::IAudioSystem* audio);
++
++  ~APU();
++
++  /**
++   * Starts the XMA decoder and the audio worker.
++   *
++   * @return Ok, or a Runtime error with the decoder status as its code.
++   */
++  [[nodiscard]] Result<void> Setup();
++
++  /** Stops the worker and the decoder and waits for the worker to end. */
++  void StopWorker();
++
++  /** Stops the worker and the decoder and closes every client stream. */
++  void Shutdown();
++
++  /**
++   * Registers a render client and opens its stream.
++   *
++   * @param callback Guest function the worker calls once per credit.
++   * @param callback_arg Title argument passed to the callback.
++   * @return The slot index, or a Runtime error with code X_STATUS_NO_MEMORY when 8 clients are
++   *         registered or X_STATUS_UNSUCCESSFUL when the audio system refuses the stream.
++   */
++  [[nodiscard]] Result<u32> RegisterClient(u32 callback, u32 callback_arg);
++
++  /**
++   * Closes a client stream and drains its credits.
++   *
++   * @param index A slot index from RegisterClient.
++   */
++  void UnregisterClient(u32 index);
++
++  /**
++   * Submits a title frame of a client.
++   *
++   * @param index A slot index from RegisterClient.
++   * @param samples_ptr Guest address of the frame.
++   */
++  void SubmitFrame(u32 index, u32 samples_ptr);
++
++  /** Parks or resumes the worker and the XMA decoder. A repeated value returns at once. */
++  void SetPaused(bool paused);
++
++  bool IsPaused() const { return paused_.load(); }
++
++  XMADecoder& GetXMADecoder() { return *xma_decoder_; }
++
++  /**
++   * Returns the channel count of the audio device. The count is 6 or 2, and 2 with no audio system.
++   */
++  u32 GetOutputChannels() const;
++
++  /** Returns the credits a slot holds. Used by tests. The credits are the semaphore count. */
++  u32 CountCredits(u32 index);
++
++  /**
++   * Takes a credit without waiting. Used by tests.
++   *
++   * @return True when a credit was taken.
++   */
++  bool TakeCredit(u32 index);
++
++ private:
++  struct Client {
++    rex::apu::AudioStreamID stream{};
++    u32 callback = 0;
++    u32 callback_arg = 0;
++    u32 wrapped_callback_arg = 0;
++    u64 frames_submitted = 0;
++    bool in_use = false;
++    bool refused_logged = false;
++    std::chrono::steady_clock::time_point ready_at{};
++    bool first_cb_logged = false;
++    bool closing = false;  // UnregisterClient ran; slot reaped by worker after callback drains
++  };
++
++  void WorkerMain();
++  // Frees the wrapped callback arg, clears the slot and drains its semaphore.
++  // Caller must hold mutex_.
++  void ReapClientLocked(u32 index);
++
++  TitleRuntime& runtime_;
++  rex::apu::IAudioSystem* audio_;
++  u32 queued_frames_;
++  std::unique_ptr<XMADecoder> xma_decoder_;
++  std::atomic<bool> worker_running_{false};
++  X_HANDLE worker_thread_ = 0;
++  platform::RankedMutex mutex_{rex::platform::lock_rank::kObjectState};
++  std::array<Client, kMaxClients> clients_{};
++  std::array<std::atomic<bool>, kMaxClients> in_callback_{};
++  std::mutex cb_done_mutex_;
++  std::condition_variable cb_done_cv_;
++  std::thread::id worker_tid_{};
++  std::array<std::unique_ptr<platform::Semaphore>, kMaxClients> semaphores_;
++  std::unique_ptr<platform::Event> shutdown_event_;
++  std::array<platform::WaitHandle*, kMaxClients + 1> wait_handles_{};
++  std::mutex pause_mutex_;
++  std::atomic<bool> paused_{false};
++  bool parked_ = false;
++  platform::Fence pause_fence_;
++  std::unique_ptr<platform::Event> resume_event_;
++};
++
++}  // namespace rex::kernel

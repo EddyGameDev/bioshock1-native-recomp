@@ -8,6 +8,7 @@ on:
     paths:
       - scripts/ci_patch_rexglue_audio.py
       - scripts/ci_patch_rexglue_pulse.py
+      - patches/rexglue-v0.0.8.3-apu-reap-fix.patch
       - .github/workflows/build-rexkernel.yml
   workflow_dispatch:
 
@@ -50,6 +51,7 @@ jobs:
             https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
           python3 scripts/ci_patch_rexglue_audio.py /tmp/rexglue-sdk
           python3 scripts/ci_patch_rexglue_pulse.py /tmp/rexglue-sdk
+          git -C /tmp/rexglue-sdk apply --whitespace=nowarn "$GITHUB_WORKSPACE/patches/rexglue-v0.0.8.3-apu-reap-fix.patch"
 
       - name: Build librexkernel.so
         run: |

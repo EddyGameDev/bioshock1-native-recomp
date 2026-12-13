@@ -265,6 +265,23 @@ Releases follow an **experimental** pre-1.0 scheme:
   DXT/BC decode, depth-clamp emulation for `GL_EXT_depth_clamp`-less GPUs, and
   new 420p/480p internal-resolution presets. See `docs/19-WORKLOG.md` Sessions
   31–34 and the Releases page for the full changelog.
+- **`v0.0.8.3.1-experimental` (Experimental Hotfix)** — On top of `v0.0.8.3`:
+  kernel events keep their wakes (`EventObject` Pulse/Set/Reset in
+  `librexkernel`), so world textures go sharp 2–3 s after a load instead of
+  46–62 s (`BS1_OLD_PULSE=1` / `BS1_OLD_RESET=1` restore the old behavior);
+  APU deferred-client reap fix (a client whose audio callback was stuck
+  >250 ms is now reaped by the APU worker — patch wired into the kernel CI
+  build); upstream ReXGlue kernel backports (zero-delay yield, RWLock wake,
+  raw-physical-view writable, 64-bit IO-completion timeout, `NtOpenFile`
+  share access, 12-byte XMA loop data); and the merged GLES3 series from the
+  `okkyun7-cmd` fork — aliased-EDRAM clears, CF_LOOP off-by-one, cubemap
+  layout/swizzle, full HDR refraction copy, UBO gather-skip + 64 MB UBO ring,
+  parallel texture linearization, Fresnel rim speckle fix, selective 8x AF on
+  guest-AF world textures, 32 MB index ring with NEON streaming, the O(N²)
+  buffer-eviction fix, and RP Duo ringCv/core-balancing + ThinLTO/ADPF
+  tuning. The 16x-AF + CAS present experiment was reverted and is not
+  included. Verified on SM-G998B (Mali-G78): title at 59–60 FPS @540p,
+  Continue loads, textures stream sharp, `APU to=0`, audio not stalled.
 
 See the [Releases page](../../releases) for notes.
 
