@@ -14,9 +14,13 @@
 #include <filesystem>
 #include <thread>
 
+#include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <fstream>
 
 #include "bs1_filelog.h"
 #define GLESLOG(...) BS1_GLES_LOG_IMPL(ANDROID_LOG_INFO, __VA_ARGS__)
@@ -45,6 +49,97 @@ inline uint32_t ByteSwap32(uint32_t v) { return __builtin_bswap32(v); }
 
 inline uint32_t SwapGpuEndian(uint32_t v, uint32_t endian) {
   return rex::xenos::GPUSwap(v, static_cast<rex::xenos::Endian>(endian & 3u));
+}
+
+// Dynamic Android Performance Hint (ADPF, API 31+) wrapper: reports actual GPU-thread frame work
+// duration against a 16.67ms (60 FPS) deadline so Qualcomm PowerHAL boosts big/prime clocks on RP Duo.
+struct AdpfHintSession {
+  void* lib = nullptr;
+  void* session = nullptr;
+  using GetManagerFn = void* (*)();
+  using CreateSessionFn = void* (*)(void*, const int32_t*, size_t, int64_t);
+  using ReportDurationFn = int (*)(void*, int64_t);
+  using CloseSessionFn = void (*)(void*);
+  ReportDurationFn reportFn = nullptr;
+  CloseSessionFn closeFn = nullptr;
+
+  void Init(int64_t targetNs) {
+    lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return;
+    auto getMgr = reinterpret_cast<GetManagerFn>(dlsym(lib, "APerformanceHint_getManager"));
+    auto createSess =
+        reinterpret_cast<CreateSessionFn>(dlsym(lib, "APerformanceHint_createSession"));
+    reportFn =
+        reinterpret_cast<ReportDurationFn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+    closeFn = reinterpret_cast<CloseSessionFn>(dlsym(lib, "APerformanceHint_closeSession"));
+    if (!getMgr || !createSess || !reportFn || !closeFn) return;
+    void* mgr = getMgr();
+    if (!mgr) return;
+    const int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
+    session = createSess(mgr, &tid, 1, targetNs);
+    if (session) {
+      GLESLOG("ADPF: created 60fps performance hint session for BS1-GLES3 (tid=%d, target=%.2fms)",
+              tid, static_cast<double>(targetNs) * 1e-6);
+    }
+  }
+
+  void Report(int64_t actualNs) {
+    if (session && reportFn && actualNs > 0) {
+      reportFn(session, actualNs);
+    }
+  }
+
+  void Shutdown() {
+    if (session && closeFn) {
+      closeFn(session);
+      session = nullptr;
+    }
+    if (lib) {
+      dlclose(lib);
+      lib = nullptr;
+    }
+  }
+};
+
+AdpfHintSession g_adpfSession;
+std::chrono::steady_clock::time_point g_frameStartTime{};
+bool g_frameStartValid = false;
+
+void PinRenderThreadToFastCores() {
+  uint32_t freqs[16] = {};
+  uint32_t maxFreq = 0;
+  uint32_t minFreq = 0xFFFFFFFFu;
+  int numCpus = 0;
+  for (int c = 0; c < 16; ++c) {
+    char path[96];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+    std::ifstream f(path);
+    uint32_t khz = 0;
+    if (!(f >> khz) || khz == 0) continue;
+    freqs[c] = khz;
+    if (khz > maxFreq) maxFreq = khz;
+    if (khz < minFreq) minFreq = khz;
+    numCpus = c + 1;
+  }
+  if (numCpus <= 1 || maxFreq == 0 || maxFreq == minFreq) return;
+
+  // Pin BS1-GLES3 to the fast Big+Prime cluster (all cores faster than minFreq, e.g. RP Duo's
+  // 5x Cortex-A720 cpu3..7), keeping it strictly off slow LITTLE cores (cpu0..2) while allowing
+  // the scheduler & ADPF to balance BS1-GLES3 alongside the heavy guest CPU threads without
+  // starving them off the Prime core.
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  int fastCount = 0;
+  for (int c = 0; c < numCpus; ++c) {
+    if (freqs[c] > minFreq) {
+      CPU_SET(c, &mask);
+      ++fastCount;
+    }
+  }
+  if (fastCount > 0 && sched_setaffinity(0, sizeof(mask), &mask) == 0) {
+    GLESLOG("RP-DUO-OPT: pinned BS1-GLES3 to %d fast cores (>%u kHz, maxFreq=%u kHz)",
+            fastCount, minFreq, maxFreq);
+  }
 }
 
 }  // namespace
@@ -112,6 +207,9 @@ rex::Result<void> CustomXenosGraphicsDriver::AttachTitle(const rex::TitleInfo& i
   interrupts_ = &interrupts;
 
   registers_.fill(0);
+  ++vsConstGen_;
+  ++psConstGen_;
+  ++boolConstGen_;
   binMask_ = 0xFFFFFFFFFFFFFFFFULL;
   binSelect_ = 0xFFFFFFFFFFFFFFFFULL;
   ringAddress_ = 0;
@@ -216,12 +314,18 @@ rex::u32 CustomXenosGraphicsDriver::ReadRegister(rex::u32 index) {
 void CustomXenosGraphicsDriver::WriteRegister(rex::u32 index, rex::u32 value) {
   using Reg = rex::xenos::Register;
   if (index == static_cast<uint32_t>(Reg::CP_RB_WPTR)) {
-    writeIndex_.store(value, std::memory_order_release);
-    ringCv_.notify_all();
+    // Hold ringMutex_ across the store so WorkerLoop's ringCv_.wait_for can never miss a wakeup
+    // (previously caused 8ms sleep stalls whenever BS1-GLES3 outran the guest CPU!).
+    {
+      std::lock_guard lock(ringMutex_);
+      writeIndex_.store(value, std::memory_order_release);
+    }
+    ringCv_.notify_one();
     return;
   }
   if (index >= registers_.size()) return;
   registers_[index] = value;
+  MarkRegsWritten(index, 1u);
 
   if (index >= static_cast<uint32_t>(Reg::SCRATCH_REG0) &&
       index <= static_cast<uint32_t>(Reg::SCRATCH_REG7)) {
@@ -360,7 +464,15 @@ void CustomXenosGraphicsDriver::LoadShaderMicrocode(bool pixel, const uint8_t* b
 
 void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   pthread_setname_np(pthread_self(), "BS1-GLES3");
+  // Keep inherited -10 nice (matching Android game threads; avoid -16 which starves guest CPU).
+  if (getpriority(PRIO_PROCESS, 0) > -10) {
+    setpriority(PRIO_PROCESS, 0, -10);
+  }
+  PinRenderThreadToFastCores();
+  g_adpfSession.Init(16666667LL);
+  g_frameStartValid = false;
   if (!backend_.EnsureInitialized(memory_, watch_)) {
+    g_adpfSession.Shutdown();
     GLESERR("Gles3Backend failed to initialize on GPU worker thread!");
     return;
   }
@@ -372,9 +484,9 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
   uint32_t accBatches = 0;
 
   while (!stop.stop_requested()) {
-    uint32_t wptr = 0;
-    uint32_t ringSize = 0;
-    {
+    uint32_t wptr = writeIndex_.load(std::memory_order_acquire);
+    uint32_t ringSize = ringSizeBytes_;
+    if (ringSize == 0 || wptr == 0xBAADF00Du || wptr == readIndex_) {
       std::unique_lock lock(ringMutex_);
       ringCv_.wait_for(lock, std::chrono::milliseconds(8), [&]() {
         if (stopping_ || stop.stop_requested()) return true;
@@ -442,6 +554,7 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
     }
   }
 
+  g_adpfSession.Shutdown();
   backend_.ShutdownOnGpuThread();
 }
 
@@ -468,7 +581,20 @@ uint32_t CustomXenosGraphicsDriver::ExecutePrimaryBuffer(uint32_t readIndex, uin
 void CustomXenosGraphicsDriver::ExecuteIndirectBuffer(uint32_t physAddr, uint32_t dwordCount,
                                                       std::stop_token stop) {
   if (!memory_ || dwordCount == 0) return;
-  auto span = memory_->GetReadOnlyPhysicalSpan({physAddr & kPhysicalMask, dwordCount * 4u});
+  const uint32_t addr = physAddr & kPhysicalMask;
+  const uint8_t* dataPtr = backend_.Resources().PhysicalPtr(addr, static_cast<size_t>(dwordCount) * 4u);
+  if (dataPtr) {
+    DwordReader reader;
+    reader.base = dataPtr;
+    reader.capacityDwords = dwordCount;
+    reader.readIndex = 0;
+    reader.remainingDwords = dwordCount;
+    while (!reader.Empty() && !stop.stop_requested()) {
+      if (!ExecutePacket(reader, stop)) break;
+    }
+    return;
+  }
+  auto span = memory_->GetReadOnlyPhysicalSpan({addr, dwordCount * 4u});
   if (!span) return;
   DwordReader reader;
   reader.base = reinterpret_cast<const uint8_t*>(span->data());
@@ -500,6 +626,7 @@ bool CustomXenosGraphicsDriver::ExecuteType0(DwordReader& reader, uint32_t packe
   const bool oneReg = ((packet >> 15) & 1u) != 0;
   if (!oneReg && baseIndex >= 0x2000u && baseIndex + count <= registers_.size()) {
     reader.ReadSwapBulk(&registers_[baseIndex], count);
+    MarkRegsWritten(baseIndex, count);
     return true;
   }
   for (uint32_t i = 0; i < count; ++i) {
@@ -529,7 +656,7 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
   if (countRemaining == 0) return false;
   const uint32_t initiator = reader.ReadSwap();
   --countRemaining;
-  WriteRegister(static_cast<uint32_t>(rex::xenos::Register::VGT_DRAW_INITIATOR), initiator);
+  registers_[static_cast<uint32_t>(rex::xenos::Register::VGT_DRAW_INITIATOR)] = initiator;
 
   const uint32_t sourceSelect = (initiator >> 6) & 3u;
   uint32_t indexBase = 0;
@@ -537,18 +664,20 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
     const uint32_t dmaBase = reader.ReadSwap();
     const uint32_t dmaSize = reader.ReadSwap();
     countRemaining -= 2;
-    WriteRegister(static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_BASE), dmaBase);
-    WriteRegister(static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_SIZE), dmaSize);
+    registers_[static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_BASE)] = dmaBase;
+    registers_[static_cast<uint32_t>(rex::xenos::Register::VGT_DMA_SIZE)] = dmaSize;
     const bool wide = ((initiator >> 11) & 1u) != 0;
     indexBase = dmaBase & ~(wide ? 3u : 1u);
   }
   reader.Advance(countRemaining);
 
-  const uint32_t viz = ReadRegister(static_cast<uint32_t>(rex::xenos::Register::PA_SC_VIZ_QUERY));
+  const uint32_t viz = registers_[static_cast<uint32_t>(rex::xenos::Register::PA_SC_VIZ_QUERY)];
   if ((viz & 1u) != 0 && (viz & 0x100u) != 0) return true;
 
   if (!frameStarted_) {
     frameStarted_ = true;
+    g_frameStartTime = std::chrono::steady_clock::now();
+    g_frameStartValid = true;
     ApplyLiveSettings();
     backend_.BeginFrame(frameIndex_);
   }
@@ -561,10 +690,16 @@ bool CustomXenosGraphicsDriver::ExecuteDrawPacket(DwordReader& reader, uint32_t 
     g_profResolveMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
     ++g_profResolves;
   } else if (mode != 0u) {
-    const auto t0 = std::chrono::steady_clock::now();
-    backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_);
-    const auto t1 = std::chrono::steady_clock::now();
-    g_profDrawMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if ((g_profDraws & 15u) == 0u) {
+      const auto t0 = std::chrono::steady_clock::now();
+      backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_, vsConstGen_,
+                           psConstGen_, boolConstGen_);
+      const auto t1 = std::chrono::steady_clock::now();
+      g_profDrawMs += std::chrono::duration<double, std::milli>(t1 - t0).count() * 16.0;
+    } else {
+      backend_.ExecuteDraw(registers_.data(), initiator, indexBase, memory_, vsConstGen_,
+                           psConstGen_, boolConstGen_);
+    }
     ++g_profDraws;
   }
   return true;
@@ -619,6 +754,14 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
                                 gammaLut_, lutVersion_, lutWritten_);
         const auto t1 = std::chrono::steady_clock::now();
         g_profPresentMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (g_frameStartValid) {
+          // Report CPU+driver render work duration (excluding VSync sleep inside eglSwapBuffers)
+          // to Android ADPF so PowerHAL boosts CPU clocks whenever work approaches 16.67ms.
+          const int64_t workNs =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t0 - g_frameStartTime).count();
+          g_adpfSession.Report(workNs);
+          g_frameStartValid = false;
+        }
         ++frameIndex_;
         frameStarted_ = false;
       }
@@ -911,6 +1054,7 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
       const uint32_t dst = base + index;
       if (dst + n <= registers_.size()) {
         reader.ReadSwapBulk(&registers_[dst], n);
+        MarkRegsWritten(dst, n);
       } else {
         for (uint32_t i = 0; i < n; ++i) WriteRegister(dst + i, reader.ReadSwap());
       }
@@ -924,6 +1068,7 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
       const uint32_t n = count - 1u;
       if (index >= 0x2000u && index + n <= registers_.size()) {
         reader.ReadSwapBulk(&registers_[index], n);
+        MarkRegsWritten(index, n);
       } else {
         for (uint32_t i = 0; i < n; ++i) WriteRegister(index + i, reader.ReadSwap());
       }
@@ -945,12 +1090,25 @@ bool CustomXenosGraphicsDriver::ExecuteType3(DwordReader& reader, uint32_t packe
       else if (kind == 4) base = 0x2000u;
       else return true;
       if (memory_ && sizeDwords > 0) {
-        if (auto span = memory_->GetReadOnlyPhysicalSpan({addr, sizeDwords * 4u})) {
+        const uint8_t* rawPtr =
+            backend_.Resources().PhysicalPtr(addr, static_cast<size_t>(sizeDwords) * 4u);
+        if (rawPtr) {
+          const auto* src = reinterpret_cast<const uint32_t*>(rawPtr);
+          const uint32_t dst = base + index;
+          if (dst + sizeDwords <= registers_.size()) {
+            uint32_t* out = &registers_[dst];
+            for (uint32_t i = 0; i < sizeDwords; ++i) out[i] = ByteSwap32(src[i]);
+            MarkRegsWritten(dst, sizeDwords);
+          } else {
+            for (uint32_t i = 0; i < sizeDwords; ++i) WriteRegister(dst + i, ByteSwap32(src[i]));
+          }
+        } else if (auto span = memory_->GetReadOnlyPhysicalSpan({addr, sizeDwords * 4u})) {
           const auto* src = reinterpret_cast<const uint32_t*>(span->data());
           const uint32_t dst = base + index;
           if (dst + sizeDwords <= registers_.size()) {
             uint32_t* out = &registers_[dst];
             for (uint32_t i = 0; i < sizeDwords; ++i) out[i] = ByteSwap32(src[i]);
+            MarkRegsWritten(dst, sizeDwords);
           } else {
             for (uint32_t i = 0; i < sizeDwords; ++i) WriteRegister(dst + i, ByteSwap32(src[i]));
           }

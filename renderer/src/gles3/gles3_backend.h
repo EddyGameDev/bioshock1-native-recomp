@@ -41,7 +41,8 @@ class Gles3Backend {
 
   bool BeginFrame(uint64_t frame);
   bool ExecuteDraw(const uint32_t* regs, uint32_t initiator, uint32_t indexBase,
-                   rex::IPhysicalMemory* memory);
+                   rex::IPhysicalMemory* memory, uint32_t vsConstGen = 0, uint32_t psConstGen = 0,
+                   uint32_t boolConstGen = 0);
   bool ExecuteResolve(const uint32_t* regs);
   void ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fbHeight, bool useLanczos,
                       bool letterbox, bool vsync, const uint32_t* gammaLut, uint64_t gammaVersion,
@@ -139,9 +140,9 @@ class Gles3Backend {
                        const float blendFactor[4], bool forceAll);
   void ApplyDepthStencilState(uint32_t depthControl, uint32_t stencilRefMask,
                               uint32_t stencilRefMaskBF, bool hasDepth, bool polygonal,
-                              bool cullFront, bool cullBack);
+                              bool cullFront, bool cullBack, bool forceAll);
   void ApplyRasterizerState(uint32_t suScModeControl, uint32_t clipControl, bool rectangles,
-                            float slopeBias, float depthBiasUnits);
+                            float slopeBias, float depthBiasUnits, bool forceAll);
 
   std::mutex surfaceMutex_;
   ANativeWindow* pendingWindow_ = nullptr;
@@ -191,7 +192,7 @@ class Gles3Backend {
   GLuint uboPresent_ = 0;
   GLuint indexBuf_ = 0;
   uint8_t* indexBufPtr_ = nullptr;
-  size_t indexBufCap_ = 16u * 1024u * 1024u;
+  size_t indexBufCap_ = 32u * 1024u * 1024u;
   size_t indexRingOffset_ = 0;
   GLsync indexHalfFence_[2] = {nullptr, nullptr};
   int indexHalf_ = 0;
@@ -208,6 +209,9 @@ class Gles3Backend {
     GLuint tex = 0;
     GLuint smp = 0;
     bool isCube = false;
+    bool watchArmed = false;
+    uint32_t physAddr = 0;
+    uint32_t byteSize = 0;
     uint32_t swizzle = 0x688u;
     uint32_t* hwSwizzlePtr = nullptr;
     uint32_t writeSeq = 0;
@@ -255,13 +259,19 @@ class Gles3Backend {
   int32_t lastScissor_[4] = {0, 0, 0, 0};
   bool lastScissorEnabled_ = false;
   bool boolsValid_ = false;
+  uint32_t lastBoolConstGen_ = 0;
   uint32_t lastBools_[40] = {};
   bool drawConstValid_ = false;
+  bool drawConstTexSizeDirty_ = false;
   DrawConstantsCpu lastDrawConst_{};
   bool vsFloatsValid_ = false;
+  Gles3Shaders::Handle lastVsConstH_ = 0;
+  uint32_t lastVsConstGen_ = 0;
   size_t lastVsFloatBytes_ = 0;
   float lastVsFloats_[256 * 4] = {};
   bool psFloatsValid_ = false;
+  Gles3Shaders::Handle lastPsConstH_ = 0;
+  uint32_t lastPsConstGen_ = 0;
   size_t lastPsFloatBytes_ = 0;
   float lastPsFloats_[256 * 4] = {};
 
@@ -310,6 +320,16 @@ class Gles3Backend {
   GLuint lastColorResolveSrcTex_ = 0;
   uint32_t sameDestResolveStreak_ = 0;
   bool only3DMeshDrawsSinceResolve_ = true;
+  // Sibling coplanar refractive water-tile resolve coalescing:
+  // BioShock splits floor water into ~22 adjacent non-overlapping tiles using the same VS and
+  // issues a full 1280x720 HDR refraction resolve before every single tile. Deferring sibling
+  // copies and lazily flushing if a different shader samples destBase eliminates ~20 full-screen
+  // GMEM flushes/frame while preserving exact refraction for any overlapping waterfall/glass!
+  Gles3Shaders::Handle refractChainVs_ = 0;
+  uint32_t refractChainDstBase_ = 0;
+  GLuint refractChainSrcTex_ = 0;
+  uint32_t refractChainDraws_ = 0;
+  bool refractChainValid_ = false;
   struct PendingResolve {
     bool valid = false;
     GLuint srcTex = 0;
@@ -347,8 +367,6 @@ class Gles3Backend {
   uint32_t gpuProfPassMaxPsLen_ = 0;
   uint32_t gpuProfFboSwitches_ = 0;
   bool sampleDrawBreak_ = false;
-  void* diagFile_ = nullptr;
-  uint32_t diagDrawIdx_ = 0;
 };
 
 }  // namespace bs1::renderer::gles3

@@ -29,6 +29,7 @@ struct Translation {
   uint32_t colourTargets = 1;         // bitmask of exported oC0..oC3
   bool writesDepth = false;
   bool usesKill = false;
+  bool usesTexSize = false;
   bool usedInterpreter = false;  // true when EmitStructured failed and the 65536-step interpreter was emitted
   uint32_t fresnelSuppressed = 0;  // exp2(pow(1-|dot|,k)) rim terms forced to 0 at translate time
   uint32_t fresnelDiag = 0;  // packed chain-stage hit counts (diag): dot|fres<<8|log<<16|pow<<24
@@ -40,6 +41,9 @@ Translation Translate(const std::vector<uint32_t>& words, bool pixel);
 /** Some GPUs (e.g. Mali) expose zero vertex SSBOs; use texture buffers there. */
 void SetVertexTextureBuffers(bool enabled);
 bool VertexTextureBuffers();
+
+/** Whether translated pixel shaders emit FP16 mediump variants requiring BS1_HIGHP overrides. */
+constexpr bool UseMediump() { return false; }
 
 /** Version hash for invalidating disk binary shader caches when translator output changes. */
 uint64_t Version();
