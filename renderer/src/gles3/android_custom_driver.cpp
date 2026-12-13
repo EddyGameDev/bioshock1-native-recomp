@@ -522,12 +522,13 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
       const auto gpu = backend_.TakeGpuStats();
       const auto stall = backend_.Resources().TakeStallStats();
       const auto trans = backend_.Shaders().TakeTransStats();
+      const auto presSplit = backend_.TakePresSplit();
       const uint32_t fenceWaits = backend_.TakeFenceWaits() + stall.fenceWaits;
       const double fenceWaitMs = backend_.TakeFenceWaitMs() + stall.fenceWaitMs;
       GLESLOG(
           "PERF(10s): swaps=%llu batches=%u exec=%.1fms(maxBatch=%.1f) (draw=%.1f/%u[s=%.0f t=%.0f v=%.0f u=%.0f c=%.0f(p=%.0f e=%.0f f=%.0f d=%.0f|st=%u fb=%u ar=%u)] res=%.1f/%u pres=%.1f wait=%.1f/%u lastWait=0x%X:%X/%X) "
           "resolves=(color=%u depth=%u direct=%u skip=%u rej[s=%u c=%u b=%u] px=%llu alias=%u/%u/%u/%u) shaders=%u/%u tboUp=%u/%u "
-          "frame=[%u %u %u %u %u %u %u max=%.1f] fence=%u/%.1fms texUp=%u/%.1fms(max=%.1f) trans=%u/%.1fms(max=%.1f) gpu=%u/%.2fms(max=%.1f)",
+          "frame=[%u %u %u %u %u %u %u max=%.1f] fence=%u/%.1fms texUp=%u/%.1fms(max=%.1f) trans=%u/%.1fms(max=%.1f) gpu=%u/%.2fms(max=%.1f) presSplit=%.0f/%.0f/%.0f",
           static_cast<unsigned long long>(curFrame - lastFrameIdx), accBatches, accExecMs,
           accMaxBatchMs, g_profDrawMs, g_profDraws, db.setupMs, db.texMs, db.vbMs, db.uboMs,
           db.callMs, db.progMs, db.eboMs, db.fbIdxMs, db.glDrawMs, db.staticDraws,
@@ -542,7 +543,8 @@ void CustomXenosGraphicsDriver::WorkerLoop(std::stop_token stop) {
           fs.buckets[3], fs.buckets[4], fs.buckets[5], fs.buckets[6], fs.maxMs, fenceWaits,
           fenceWaitMs, stall.texUploads, stall.texUploadMs, stall.texUploadMaxMs, trans.count,
           trans.totalMs, trans.maxMs, gpu.samples,
-          gpu.samples > 0 ? gpu.totalMs / gpu.samples : 0.0, gpu.maxMs);
+          gpu.samples > 0 ? gpu.totalMs / gpu.samples : 0.0, gpu.maxMs, presSplit.other,
+          presSplit.draw, presSplit.swap);
       backend_.ResetResolveStats();
       backend_.ResetDrawBreakdown();
       backend_.ResetFrameStats();

@@ -3176,6 +3176,7 @@ bool Gles3Backend::ExecuteResolve(const uint32_t* regs) {
 void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fbHeight,
                                   bool useLanczos, bool letterbox, bool vsync,
                                   const uint32_t* gammaLut, uint64_t gammaVersion, bool hasGamma) {
+  const auto presT0 = std::chrono::steady_clock::now();
   {
     const auto now = std::chrono::steady_clock::now();
     if (lastPresentValid_) {
@@ -3363,6 +3364,7 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
                                                      : shaders_.PresentBilinearProgram();
   glUseProgram(prog);
   glBindVertexArray(emptyVao_);
+  const auto presT1 = std::chrono::steady_clock::now();
   if (gpuProfActive_) {
     using clk = std::chrono::steady_clock;
     auto nowMs = []() {
@@ -3380,7 +3382,12 @@ void Gles3Backend::ExecutePresent(uint32_t fbAddr, uint32_t fbWidth, uint32_t fb
             t0 - gpuProfLastStampMs_, t1 - t0, t2 - t1);
   } else {
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    const auto presT2 = std::chrono::steady_clock::now();
     eglSwapBuffers(display_, surface_);
+    const auto presT3 = std::chrono::steady_clock::now();
+    presOtherMs_ += std::chrono::duration<double, std::milli>(presT1 - presT0).count();
+    presDrawMs_ += std::chrono::duration<double, std::milli>(presT2 - presT1).count();
+    presSwapMs_ += std::chrono::duration<double, std::milli>(presT3 - presT2).count();
   }
   if (gpuTimerOk_ && gpuActiveIdx_ >= 0) {
     s_glEndQueryEXT(kGlTimeElapsedExt);

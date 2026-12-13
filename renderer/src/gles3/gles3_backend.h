@@ -84,6 +84,14 @@ class Gles3Backend {
   void ResetDrawBreakdown() { drawBreak_ = DrawBreakdown{}; }
 
   ResolveStats GetResolveStats() const { return resolveStats_; }
+  // Present sub-timers (other/drawSubmit/swap) for PERF(10s) presSplit.
+  double presOtherMs_ = 0, presDrawMs_ = 0, presSwapMs_ = 0;
+  struct PresSplit { double other = 0, draw = 0, swap = 0; };
+  PresSplit TakePresSplit() {
+    PresSplit r{presOtherMs_, presDrawMs_, presSwapMs_};
+    presOtherMs_ = presDrawMs_ = presSwapMs_ = 0;
+    return r;
+  }
   void ResetResolveStats() { resolveStats_ = ResolveStats{}; }
 
   // Present-to-present frame-time buckets (ms): <12.5, <20, <30, <45, <70, <120, >=120.
