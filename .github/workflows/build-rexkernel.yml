@@ -6,6 +6,7 @@ on:
       - fix/gles3-edram-alias-clear
     paths:
       - scripts/ci_patch_rexglue_audio.py
+      - scripts/ci_patch_rexglue_pulse.py
       - .github/workflows/build-rexkernel.yml
   workflow_dispatch:
 
@@ -47,6 +48,7 @@ jobs:
           git clone --depth 1 --branch v0.11.0 --recurse-submodules --shallow-submodules \
             https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
           python3 scripts/ci_patch_rexglue_audio.py /tmp/rexglue-sdk
+          python3 scripts/ci_patch_rexglue_pulse.py /tmp/rexglue-sdk
 
       - name: Build librexkernel.so
         run: |
