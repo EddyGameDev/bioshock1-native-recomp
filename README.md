@@ -282,6 +282,16 @@ Releases follow an **experimental** pre-1.0 scheme:
   tuning. The 16x-AF + CAS present experiment was reverted and is not
   included. Verified on SM-G998B (Mali-G78): title at 59–60 FPS @540p,
   Continue loads, textures stream sharp, `APU to=0`, audio not stalled.
+- **`v0.0.8.3.2-experimental` (Experimental Hotfix 2)** — Fixes a crash loop
+  on Adreno devices: the trig-gated wait sampler (`bs1_siglog.trig`) walked
+  guest thread stacks with raw `TranslateVirtual` dereferences and faulted
+  (SIGSEGV/SEGV_ACCERR in `WaitSamplerLoop`, thread "Title Monitor") a few
+  seconds into boot whenever the trig file was present. The sampler now uses
+  checked guest reads (`TryTranslateVirtual`) for both the stack walk and the
+  `X_KTHREAD` terminated flag, returning no frames instead of crashing.
+  Verified on SM-A366B (Adreno 710, Android 16) with the trig file present:
+  boots through the copyright screens to the title, Continue loads the save,
+  no crash.
 
 See the [Releases page](../../releases) for notes.
 
