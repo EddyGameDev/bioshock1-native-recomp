@@ -2422,17 +2422,17 @@ GLuint Gles3Resources::SamplerFor(const uint32_t words[6]) {
   const bool noMips = (mipFilter == 2u);
   const bool magLin = (magFilter != 0u);
   const bool minLin = (minFilter != 0u);
-  // Respect Xenos fetch-constant aniso_filter (bits 25..27) instead of forcing 4x AF on
-  // normal maps, lightmaps, masks, water ripples, and particles that requested 1x filtering.
+  // Respect Xenos fetch-constant aniso_filter (bits 25..27) so normal maps, lightmaps,
+  // masks, water ripples, and particles stay at 1x, while boosting textures that already
+  // requested anisotropic filtering (diffuse walls/floors/props) to 8x on capable GPUs.
   const uint32_t anisoBits = (words[3] >> 25) & 7u;
   uint32_t effAniso = 1u;
   if (!noMips && maxDeviceAniso_ > 1.0f && anisotropy_ > 1u && minLin) {
     if (anisoBits == 0u) {
       effAniso = 1u;
-    } else if (anisoBits <= 4u) {
-      effAniso = std::min(anisotropy_, 1u << anisoBits);
     } else {
-      effAniso = std::min(anisotropy_, 2u);
+      const uint32_t targetAniso = std::max(anisotropy_, 8u);
+      effAniso = std::min(targetAniso, static_cast<uint32_t>(maxDeviceAniso_));
     }
   }
   const uint64_t key = static_cast<uint64_t>(clampX) | (static_cast<uint64_t>(clampY) << 3) |
