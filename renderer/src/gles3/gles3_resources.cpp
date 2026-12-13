@@ -2423,19 +2423,21 @@ GLuint Gles3Resources::SamplerFor(const uint32_t words[6]) {
   const bool magLin = (magFilter != 0u);
   const bool minLin = (minFilter != 0u);
   // Respect Xenos fetch-constant aniso_filter (bits 25..27) so normal maps, lightmaps,
-  // masks, water ripples, and particles stay untouched, while boosting textures that already
-  // requested anisotropic filtering (diffuse walls/floors/props) to 16x AF + trilinear on capable GPUs.
+  // masks, water ripples, and particles stay at 1x, while boosting textures that already
+  // requested anisotropic filtering (diffuse walls/floors/props) to 8x on capable GPUs.
   const uint32_t anisoBits = (words[3] >> 25) & 7u;
   uint32_t effAniso = 1u;
-  const bool boostWorldTex = (!noMips && anisoBits != 0u && anisotropy_ > 1u && minLin);
-  if (boostWorldTex && maxDeviceAniso_ > 1.0f) {
-    const uint32_t targetAniso = std::max(anisotropy_, 16u);
-    effAniso = std::min(targetAniso, static_cast<uint32_t>(maxDeviceAniso_));
+  if (!noMips && maxDeviceAniso_ > 1.0f && anisotropy_ > 1u && minLin) {
+    if (anisoBits == 0u) {
+      effAniso = 1u;
+    } else {
+      const uint32_t targetAniso = std::max(anisotropy_, 8u);
+      effAniso = std::min(targetAniso, static_cast<uint32_t>(maxDeviceAniso_));
+    }
   }
-  const uint32_t effMipFilter = (boostWorldTex && mipFilter == 0u) ? 1u : mipFilter;
   const uint64_t key = static_cast<uint64_t>(clampX) | (static_cast<uint64_t>(clampY) << 3) |
                        (static_cast<uint64_t>(clampZ) << 6) | (static_cast<uint64_t>(magFilter) << 9) |
-                       (static_cast<uint64_t>(minFilter) << 11) | (static_cast<uint64_t>(effMipFilter) << 13) |
+                       (static_cast<uint64_t>(minFilter) << 11) | (static_cast<uint64_t>(mipFilter) << 13) |
                        (static_cast<uint64_t>(borderColor) << 15) | (static_cast<uint64_t>(effAniso) << 20);
   const uint32_t sSlot = static_cast<uint32_t>(key ^ (key >> 6) ^ (key >> 12) ^ (key >> 18)) & 63u;
   if (samplerL1_[sSlot].sampler != 0u && samplerL1_[sSlot].key == key) {
@@ -2461,9 +2463,9 @@ GLuint Gles3Resources::SamplerFor(const uint32_t words[6]) {
   const GLenum glMag = magLin ? GL_LINEAR : GL_NEAREST;
   GLenum glMin = minLin ? GL_LINEAR : GL_NEAREST;
   if (!noMips) {
-    if (effMipFilter == 0u) {
+    if (mipFilter == 0u) {
       glMin = minLin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
-    } else if (effMipFilter == 1u) {
+    } else if (mipFilter == 1u) {
       glMin = minLin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
     }
   }

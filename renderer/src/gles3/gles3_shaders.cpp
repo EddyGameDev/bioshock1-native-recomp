@@ -176,20 +176,8 @@ void main() {
   vec3 mx = max(max(max(s01, s11), max(s21, s10)), s12);
 
   vec2 sum = w0 + w12 + w3;
-  float eb = exp2(u_params.w);
-  vec3 c = clamp(clamp(acc / (sum.x * sum.y), mn, mx) * eb, 0.0, 1.0);
-  // Zero-extra-tap gentle Contrast Adaptive Sharpening (CAS) reusing the 4 cross neighbors
-  // already fetched for Lanczos; keeps 720p->1080p edges crisp while clamping to [mnC, mxC]
-  // and fading out on high-contrast UI/text silhouettes to avoid halos.
-  vec3 n = clamp(s10 * eb, 0.0, 1.0);
-  vec3 s = clamp(s12 * eb, 0.0, 1.0);
-  vec3 l = clamp(s01 * eb, 0.0, 1.0);
-  vec3 r = clamp(s21 * eb, 0.0, 1.0);
-  vec3 mnC = min(min(min(l, c), min(r, n)), s);
-  vec3 mxC = max(max(max(l, c), max(r, n)), s);
-  vec3 amp = sqrt(clamp(min(mnC, 1.0 - mxC) * (1.0 / max(mxC, vec3(1e-5))), 0.0, 1.0));
-  vec3 casW = amp * (-0.075);
-  c = clamp((c + (n + s + l + r) * casW) / (1.0 + 4.0 * casW), mnC, mxC);
+  vec3 c = clamp(acc / (sum.x * sum.y), mn, mx) * exp2(u_params.w);
+  c = clamp(c, 0.0, 1.0);
   frag_color = vec4(applyGamma(c), 1.0);
 }
 )GLSL";
