@@ -132,5 +132,26 @@ assert old1 in txt, "old1 not found in xboxkrnl_threading.cpp"
 assert old2 in txt, "old2 not found in xboxkrnl_threading.cpp"
 assert old3 in txt, "old3 not found in xboxkrnl_threading.cpp"
 txt = txt.replace(old1, new1, 1).replace(old2, new2, 1).replace(old3, new3, 1)
+
+# Upstream ReXGlue fix a22bd97: wake a waiting writer when an exclusive owner releases a RWLock.
+rw_old = """  }
+
+  auto readers_entry_count = --lock_ptr->readers_entry_count;
+  if (readers_entry_count) {"""
+rw_new = """  } else if (--lock_ptr->readers_entry_count) {"""
+assert rw_old in txt, "ExReleaseReadWriteLock target not found in xboxkrnl_threading.cpp"
+txt = txt.replace(rw_old, rw_new, 1)
+
 thr.write_text(txt, encoding="utf-8", newline="\n")
-print("Patched xboxkrnl_threading.cpp for BOTH World (545407D8) and Korea (54540822)!")
+print("Patched xboxkrnl_threading.cpp (Korean XAudio2 + upstream a22bd97 RWLock fix)!")
+
+# Upstream ReXGlue fix a114a9b: yield on a zero delay at normal guest priority instead of
+# sleeping 100us on POSIX/Android hosts (where ThreadPriority::kBelowNormal == +8).
+kthr = sdk_dir / "src/kernel/kernel_thread.cpp"
+ktxt = kthr.read_text(encoding="utf-8")
+delay_old = "if (priority_ <= rex::platform::ThreadPriority::kBelowNormal) {"
+delay_new = "if (priority_ < 0) {"
+assert delay_old in ktxt, "KernelThread::Delay target not found in kernel_thread.cpp"
+ktxt = ktxt.replace(delay_old, delay_new, 1)
+kthr.write_text(ktxt, encoding="utf-8", newline="\n")
+print("Patched kernel_thread.cpp (upstream a114a9b POSIX zero-delay yield fix)!")

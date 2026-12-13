@@ -1,0 +1,90 @@
+name: Build ReXGlue Kernel Fix (arm64-v8a)
+
+on:
+  push:
+    branches:
+      - fix/gles3-edram-alias-clear
+    paths:
+      - scripts/ci_patch_rexglue_audio.py
+      - .github/workflows/build-rexkernel.yml
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (ninja)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - name: Locate or install Android NDK (r30 / r29 / r28)
+        id: ndk
+        run: |
+          NDK_DIR=""
+          for ver in r30 r29 r28c; do
+            URL="https://dl.google.com/android/repository/android-ndk-${ver}-linux.zip"
+            if curl -fsI "$URL" >/dev/null 2>&1; then
+              echo "Downloading NDK ${ver}..."
+              curl -fsSL "$URL" -o /tmp/ndk.zip
+              unzip -q /tmp/ndk.zip -d /tmp/ndk
+              NDK_DIR=$(find /tmp/ndk -maxdepth 1 -mindepth 1 -type d | head -n 1)
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Clone and patch rexglue-sdk v0.11.0
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.11.0 --recurse-submodules --shallow-submodules \
+            https://github.com/rexglue/rexglue-sdk.git /tmp/rexglue-sdk
+          python3 scripts/ci_patch_rexglue_audio.py /tmp/rexglue-sdk
+
+      - name: Build librexkernel.so
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk_dir }}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          STRIP="$TC/llvm-strip"
+          READELF="$TC/llvm-readelf"
+
+          mkdir -p /tmp/vma
+          touch /tmp/vma/vk_mem_alloc.h
+
+          cmake -S /tmp/rexglue-sdk -B /tmp/rex-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DREXGLUE_BUILD_TESTS=OFF \
+            -DREXGLUE_BUILD_TOOLS=OFF \
+            -DREXGLUE_VMA_INCLUDE_DIR=/tmp/vma \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod+crc -DREX_HOST_ALLOC_SANITIZED=1" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod+crc -DREX_HOST_ALLOC_SANITIZED=1"
+
+          cmake --build /tmp/rex-build --target rexkernel -j"$(nproc)"
+
+          mkdir -p /tmp/out_libs
+          SRC=$(find /tmp/rexglue-sdk/out /tmp/rex-build -name "librexkernel.so" -type f 2>/dev/null | head -n 1)
+          test -n "$SRC"
+          cp "$SRC" /tmp/out_libs/librexkernel.so
+          "$STRIP" --strip-unneeded /tmp/out_libs/librexkernel.so
+          ls -lh /tmp/out_libs/librexkernel.so
+          "$READELF" -d /tmp/out_libs/librexkernel.so | grep -E "SONAME|NEEDED"
+
+      - name: Upload librexkernel.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: librexkernel
+          path: /tmp/out_libs/librexkernel.so
